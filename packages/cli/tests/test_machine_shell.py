@@ -185,6 +185,12 @@ def test_env_zsh_exposes_shared_math_engines_directly_to_standard_commands(env, 
     assert own["JULIA_LOAD_PATH"] == "@:@stdlib"
     assert own["LEAN_PATH"] == "/own/lean"
     assert own["MACTRL_OCTAVE_BIN"] == "/own/octave"
+    if Path("/Library/TeX/texbin").is_dir():
+        non_login_path = subprocess.run(
+            ["/bin/zsh", "-c", "printf '%s' \"$PATH\""], capture_output=True, text=True, timeout=30, check=True,
+            env={"HOME": str(env["home"]), "PATH": "/usr/bin:/bin"},
+        ).stdout.split(":")
+        assert non_login_path.count("/Library/TeX/texbin") == 1
 
 
 def test_aliases_are_quoted_for_zsh(env):

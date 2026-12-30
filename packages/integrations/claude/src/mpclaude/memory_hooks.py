@@ -1,8 +1,8 @@
 """Claude Code hooks and the command line of personal memory.
 
 - ``SessionStart`` tells a session what holds here and which skills exist.
-- ``UserPromptSubmit`` ends a running review and adds what the message newly touches.
-- ``Stop`` counts the turn and starts a review when one is due.
+- ``UserPromptSubmit`` ends a running review, registers any review veto, and adds relevant memories.
+- ``Stop`` counts the turn and starts a review only if due and permitted.
 
 None of them calls a model. A fault in memory is written to a log and never disturbs the session.
 """
@@ -37,6 +37,27 @@ _TAIL_BYTES = 64 * 1024
 _SCRATCH = ("/private/tmp", "/private/var")
 # How a message begins that Claude Code or another agent wrote into the session, not the user.
 _NOT_THE_USER = re.compile(r"(?:Another Claude session sent[^\n]*\s*)?<(?:agent-message|cross-session-message|task-notification|system-reminder)\b|\[SYSTEM NOTIFICATION")
+# Match a direct instruction, not every mention of a veto phrase in a user's prompt.
+_VETO_PUNCTUATION = re.compile(r"[.!！。;；、,，]+$")
+_ZH_VETO = re.compile(
+    r"(?:(?:这次|这件事|这个|这条|这段|这回|这一轮|这些|以上)[，,]?\s*)?(?:请\s*)?"
+    r"(?:不要|别|不用)\s*(?:记住|记下|记到记忆里|存到记忆里)"
+    r"(?:这次(?:的内容)?|这件事|这个|这条|这段|这些(?:内容)?|它|了)?"
+)
+_EN_VETO = re.compile(
+    r"(?:please,?\s+)?(?:don['’]t|do not)\s+remember"
+    r"(?:\s+(?:this(?: (?:turn|task|conversation|one))?|that|it|anything))?"
+    r"(?:,?\s+please)?", re.IGNORECASE,
+)
+_VETO_CONTEXT = "The user asked not to remember this turn. Do not save its content to memory or skills."
+
+
+def _veto_prompt(prompt: str) -> bool:
+    text = prompt.strip()
+    if not text or len(text) > 160 or len(text.splitlines()) != 1 or any(char in text for char in '`"“”「」[]<>:：'):
+        return False
+    text = _VETO_PUNCTUATION.sub("", text).rstrip()
+    return bool(_ZH_VETO.fullmatch(text) or _EN_VETO.fullmatch(text))
 
 
 def memory_folder(store: MemoryStore) -> Path | None:
@@ -95,9 +116,11 @@ def _note(state: Path, message: str) -> None:
 
 
 def on_start(store: MemoryStore, anchors: Anchors, session: str, payload: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Tell what holds here. A resumed session still has it in its context; a compacted one is told again."""
+    """Inject standing memory; a fresh or cleared session also starts a new review generation."""
     source = payload.get("source")
     if source in ("startup", "clear"):
+        review.begin_turn(store.state, session, veto=False)
+        review.cancel_review(store.state, session)
         review.begin_count(store.state, session, str(payload.get("model") or ""))
     if source == "resume" and store.knows(session):
         return None
@@ -110,16 +133,21 @@ def on_start(store: MemoryStore, anchors: Anchors, session: str, payload: Mappin
 
 
 def on_prompt(store: MemoryStore, anchors: Anchors, session: str, payload: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Make way for the user, then add what the message newly touches and what always holds."""
+    """Invalidate the old review, register a direct user veto, and inject relevant memory."""
     prompt = str(payload.get("prompt") or "")
     if _NOT_THE_USER.match(prompt.lstrip()):
         return None
+    veto = _veto_prompt(prompt)
+    review.begin_turn(store.state, session, veto=veto)
     review.cancel_review(store.state, session)
     answer: dict[str, Any] = {}
     reading = store.read_turn(anchors, session, prompt, _last_reply(str(payload.get("transcript_path") or "")))
     standing = store.standing(anchors, session)
-    if reading.entries or reading.skills or standing:
-        answer = _context("UserPromptSubmit", turn_block(reading, standing))
+    context = [turn_block(reading, standing)] if reading.entries or reading.skills or standing else []
+    if veto:
+        context.append(_VETO_CONTEXT)
+    if context:
+        answer = _context("UserPromptSubmit", "\n\n".join(context))
     notice = review.session_file(store.state, session, ".notice")
     if notice.is_file():
         answer["systemMessage"] = notice.read_text(encoding="utf-8")
@@ -128,12 +156,18 @@ def on_prompt(store: MemoryStore, anchors: Anchors, session: str, payload: Mappi
 
 
 def on_stop(store: MemoryStore, anchors: Anchors, session: str, payload: Mapping[str, Any]) -> None:
-    """Count the finished turn and hand the rest to a separate process."""
+    """Count the finished turn, scheduling a permitted review or lightweight upkeep if due."""
+    try:
+        turn, veto = review.review_turn(store.state, session)
+        enabled = not veto and review.auto_review_enabled(store.state)
+    except (OSError, ValueError) as exc:
+        _note(store.state, f"auto-review paused: {exc}")
+        turn, enabled = "", False
     transcript = Path(str(payload.get("transcript_path") or ""))
-    kind = review.due_review(store.state, session, transcript) if transcript.is_file() else ""
+    kind = review.due_review(store.state, session, transcript, enabled=enabled) if transcript.is_file() else ""
     if kind:
-        review.start_worker(store.state, "review", session, str(transcript), str(payload["cwd"]), kind)
-    elif copy_due(store):
+        review.start_worker(store.state, "review", session, str(transcript), str(payload["cwd"]), kind, "--turn", turn)
+    elif tidy_due(store) or copy_due(store):
         review.start_worker(store.state, "upkeep")
 
 
@@ -204,11 +238,11 @@ def _last_reply(transcript: str) -> str:
 # -- background work -----------------------------------------------------------------------------------------
 
 
-def run_worker_review(state: Path, session: str, transcript: Path, directory: str, kind: str) -> dict[str, Any]:
-    """Run a review, then leave a line for the user when it changed something."""
+def run_worker_review(state: Path, session: str, transcript: Path, directory: str, kind: str, *, turn: str | None = None) -> dict[str, Any]:
+    """Run the queued review for its turn, leaving a user notice if it changed anything."""
     with MemoryStore(state) as store:
         before = store.last_change()
-    outcome = review.run_review(state, session, transcript, directory, kind)
+    outcome = review.run_review(state, session, transcript, directory, kind, turn=turn)
     if outcome["ended"] == "busy":
         return outcome
     with MemoryStore(state) as store:
@@ -245,7 +279,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="mpclaude-memory", description="Personal memory for Claude Code.")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("hook", help="handle one hook payload from stdin")
-    commands.add_parser("gate", help="answer the tool check of a review")
+    gate = commands.add_parser("gate", help="answer the tool check of a review")
+    gate.add_argument("--kind", default="", help="trusted review kind: memory, skill, or both")
     setup = commands.add_parser("setup", help="create or restore the store and install or remove the hooks, as configured")
     setup.add_argument("--dry-run", action="store_true")
     setup.add_argument("--json", action="store_true")
@@ -255,6 +290,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     worker.add_argument("transcript", type=Path)
     worker.add_argument("directory")
     worker.add_argument("kind", choices=tuple(review.REVIEW_PROMPTS))
+    worker.add_argument("--turn", help="prompt generation at scheduling time")
     commands.add_parser("upkeep", help="tidy, export and copy now if due")
     commands.add_parser("status", help="show what is stored and how the last reviews ended")
     commands.add_parser("search", help="search all entries").add_argument("query")
@@ -266,7 +302,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stdout.write(run_hook(sys.stdin.read()))
         return 0
     if args.command == "gate":
-        print(json.dumps(review.gate(json.load(sys.stdin))))
+        try:
+            payload = json.load(sys.stdin)
+        except ValueError:
+            payload = None
+        print(json.dumps(review.gate(payload if isinstance(payload, dict) else {}, kind=args.kind)))
         return 0
     if args.command == "setup":
         from .phases import run_memory_phase
@@ -278,7 +318,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     state = state_folder()
     try:
         if args.command == "review":
-            answer: Any = run_worker_review(state, args.session, args.transcript, args.directory, args.kind)
+            answer: Any = run_worker_review(state, args.session, args.transcript, args.directory, args.kind, turn=args.turn)
         elif args.command == "upkeep":
             answer = upkeep(state)
         else:

@@ -409,6 +409,19 @@ def test_integration_settings_state_dir_matches_mpclaude_paths_state_dir(tmp_pat
         assert loaded.yolonot_data_root == expected_state / "containers" / "gateway"
 
 
+def test_memory_auto_review_setting_is_an_optional_strict_boolean(tmp_path):
+    from mpclaude.integration_settings import load_settings_file
+
+    config = tmp_path / "integration.yaml"
+    for source, expected in (("{}\n", True), ("memory_auto_review: false\n", False), ("memory_auto_review: true\n", True)):
+        config.write_text(source)
+        assert load_settings_file(config).memory_auto_review is expected
+    for not_a_boolean in ('"false"', "null", "0"):
+        config.write_text(f"memory_auto_review: {not_a_boolean}\n")
+        with pytest.raises(ValueError, match="memory_auto_review"):
+            load_settings_file(config)
+
+
 def test_zero_argument_entry_points_for_the_control_panel(tmp_path, monkeypatch):
     from mpclaude import mcp
 

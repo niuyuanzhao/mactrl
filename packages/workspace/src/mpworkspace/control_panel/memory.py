@@ -10,7 +10,7 @@ from typing import Any
 
 from mpworkspace.control_panel.common import MSG, PanelReply, bad_request, fail, ok
 
-CHANGES = ("save", "retire", "undo", "names", "skill", "settle")
+CHANGES = ("save", "retire", "restore", "purge", "undo", "names", "skill", "settle")
 
 
 class MemoryPanel:
@@ -22,7 +22,7 @@ class MemoryPanel:
         self._lock = asyncio.Lock()
 
     async def overview(self) -> PanelReply:
-        """Return every scope, entry and skill with the latest changes; ``ready`` is false where memory is not in use."""
+        """Return scopes, active and retired entries and skills, and recent changes; ``ready`` is false without a store."""
         return await self._run("overview", {})
 
     async def item(self, query: Mapping[str, list[str]]) -> PanelReply:
@@ -55,8 +55,8 @@ class MemoryPanel:
             if code == "private":
                 fields = {"kind": MSG.message(f"memory.private.{str(fields['kind']).split()[-1]}")}
             detail = MSG.message(f"memory.{code}", **fields) if code else str(exc)
-            if code != "changed":
+            if code not in ("changed", "skill_restore_conflict"):
                 return bad_request(detail)
-            return fail(409, "changed", detail, state=(await self._run("overview", {})).body)
+            return fail(409, code, detail, state=(await self._run("overview", {})).body)
         except (OSError, RuntimeError, sqlite3.Error) as exc:
             return fail(503, "memory_unavailable", MSG.message("memory.unavailable", why=str(exc)[:200]))

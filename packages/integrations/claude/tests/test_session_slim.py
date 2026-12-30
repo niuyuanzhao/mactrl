@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import random
+import stat
+import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -189,5 +194,282 @@ def test_a_run_reports_each_session_and_refreshes_the_index(place, monkeypatch, 
     assert main(["--dry-run"]) == 0 and not asked
     assert main([]) == 0 and asked == [{"max_seconds": session_slim.INDEX_SECONDS}] and not left.exists()
     said_lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-    assert [line.get("ended") for line in said_lines] == [None, "dry run", None, "done", None]
+    assert [line.get("ended") for line in said_lines if "apfs_compress" not in line] == [None, "dry run", None, "done", None]
+    assert [line["apfs_compress"]["ended"] for line in said_lines if "apfs_compress" in line] == (
+        ["dry_run", "done"] if sys.platform == "darwin" else ["unsupported", "unsupported"]
+    )
     assert main([]) == 0 and len(asked) == 1 and listed.exists()
+
+
+DARWIN = pytest.mark.skipif(sys.platform != "darwin", reason="Requires macOS filesystem compression")
+COMPRESSIBLE = (b'{"message":"The builder is compiling project source and test fixtures."}\n' * 4096)
+
+
+def attachment(projects, name="subagents/agent-fixture.jsonl", *, data=COMPRESSIBLE):
+    path = projects / "project" / "session" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    path.chmod(0o640)
+    now = time.time_ns()
+    os.utime(path, ns=(now - 2 * 86400 * 10**9 + 17429, now - 2 * 86400 * 10**9 + 764230))
+    return path
+
+
+@pytest.fixture
+def apfs(tmp_path):
+    projects, state = tmp_path / "projects", tmp_path / "state"
+    return projects, state
+
+
+def compress(apfs, **kwargs):
+    return session_slim.compress_projects(*apfs, **kwargs)
+
+
+def record_compressors(monkeypatch):
+    commands, run = [], session_slim._run_compressor
+
+    def record(argv, deadline):
+        commands.append(Path(argv[0]).name)
+        run(argv, deadline)
+
+    monkeypatch.setattr(session_slim, "_run_compressor", record)
+    return commands
+
+
+@DARWIN
+@pytest.mark.parametrize("kind", ["text", "base64"])
+def test_native_compression_is_lossless_and_keeps_the_exact_attachment_path(apfs, monkeypatch, kind):
+    data = COMPRESSIBLE
+    name = "tool-results/step/output"  # nested, extensionless tool output
+    expected_commands = ["ditto"]
+    if kind == "base64":
+        rng = random.Random(542)
+        data = b"".join(b'{"data":"' + base64.b64encode(rng.randbytes(96 * 1024)) + b'"}\n' for _ in range(40))
+        name = "subagents/@agent 'test $name'.jsonl"  # tar archive syntax and shell metacharacters are literal
+        expected_commands += ["bash"]
+    path = attachment(apfs[0], name, data=data)
+    before = path.stat()
+    commands = record_compressors(monkeypatch)
+    report = compress(apfs)
+    after = path.stat()
+    assert commands == expected_commands and report["ended"] == "done"
+    assert after.st_flags & stat.UF_COMPRESSED and report["compressed"] == 1
+    assert (after.st_size, after.st_mode, after.st_atime_ns, after.st_mtime_ns) == (
+        before.st_size, before.st_mode, before.st_atime_ns, before.st_mtime_ns,
+    )
+    saving = (before.st_blocks - after.st_blocks) * 512
+    assert report["saved_bytes"] == saving >= max(16384, before.st_blocks * 512 // 10)
+    assert path.read_bytes() == data and set(path.parent.iterdir()) == {path}
+    commands.clear()
+    assert compress(apfs)["skipped_already"] == 1 and not commands
+    assert path.stat().st_ino == after.st_ino
+    with path.open("ab") as handle:
+        handle.write(b'{"resumed":true}\n')
+    assert path.read_bytes() == data + b'{"resumed":true}\n'
+    assert not path.stat().st_flags & stat.UF_COMPRESSED
+
+
+@DARWIN
+def test_incompressible_data_keeps_original_inode(apfs):
+    data = random.Random(18).randbytes(256 * 1024)
+    path = attachment(apfs[0], "tool-results/opaque.png", data=data)
+    before = path.stat()
+    report = compress(apfs)
+    assert report["skipped_incompressible"] == 1 and report["failed"] == 0
+    assert path.stat().st_ino == before.st_ino and path.read_bytes() == data
+    assert set(path.parent.iterdir()) == {path}
+
+
+@DARWIN
+def test_ineligible_and_symlinked_paths_never_reach_compressors(apfs, tmp_path, monkeypatch):
+    projects, state = apfs
+    recent = attachment(projects, "subagents/recent.jsonl")
+    os.utime(recent, None)
+    tiny = attachment(projects, "subagents/tiny.jsonl", data=b"short")
+    linked = attachment(projects, "tool-results/linked")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    hardlink = outside / "hardlink"
+    hardlink.hardlink_to(linked)
+    outside_file = outside / "agent-outside.jsonl"
+    outside_file.write_bytes(COMPRESSIBLE)
+    age(outside_file, 2 * 86400)
+    symlink = linked.with_name("symlink")
+    symlink.symlink_to(outside_file)
+    (linked.parent / "nested-link").symlink_to(outside, target_is_directory=True)
+    fifo = linked.with_name("fifo")
+    os.mkfifo(fifo)
+    (projects / "project" / "different-session").symlink_to(linked.parents[1], target_is_directory=True)
+    (projects / "linked-project").symlink_to(linked.parents[2], target_is_directory=True)
+    protected = attachment(projects, "tool-results/protected")
+    status = state / "supervisor" / "sessions" / "watching" / "session.json"
+    status.parent.mkdir(parents=True)
+    status.write_text(json.dumps({"session_id": "session", "phase": "recovering", "monitor_recovery": {"offset": 1}}))
+    inodes = {p: p.stat(follow_symlinks=False).st_ino for p in (recent, tiny, linked, hardlink, symlink, outside_file, fifo, protected)}
+
+    def forbidden(*_args):
+        pytest.fail("ineligible attachment reached the compressor")
+
+    monkeypatch.setattr(session_slim, "_run_compressor", forbidden)
+    assert compress(apfs) == {"scanned": 6, "compressed": 0, "skipped_already": 0, "skipped_incompressible": 0,
+                             "busy": 2, "failed": 0, "saved_bytes": 0, "ended": "done"}
+    assert all(p.stat(follow_symlinks=False).st_ino == inode for p, inode in inodes.items())
+    assert linked.stat().st_nlink == 2
+
+
+@DARWIN
+@pytest.mark.parametrize("change", ["append", "same-size", "replace", "handover"])
+def test_changes_during_staging_keep_source(apfs, monkeypatch, change):
+    path = attachment(apfs[0])
+    before = path.stat()
+    native = session_slim._run_compressor
+    data = COMPRESSIBLE
+    inode = before.st_ino
+
+    def change_source(argv, deadline):
+        nonlocal data, inode
+        native(argv, deadline)
+        if change == "append":
+            data += b"resumed\n"
+            with path.open("ab") as handle:
+                handle.write(b"resumed\n")
+        elif change == "same-size":
+            data = b"X" + data[1:]
+            with path.open("r+b") as handle:
+                handle.write(b"X")
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        elif change == "replace":
+            replacing = path.with_name("new.jsonl")
+            replacing.write_bytes(data)
+            inode = replacing.stat().st_ino
+            os.replace(replacing, path)
+        else:
+            status = apfs[1] / "supervisor" / "sessions" / "watching" / "session.json"
+            status.parent.mkdir(parents=True)
+            status.write_text(json.dumps({"session_id": "session", "phase": "recovering", "monitor_recovery": {"offset": 1}}))
+
+    monkeypatch.setattr(session_slim, "_run_compressor", change_source)
+    report = compress(apfs)
+    assert (report["busy"], report["compressed"], report["failed"]) == (1, 0, 0)
+    assert path.stat().st_ino == inode and path.read_bytes() == data
+    assert set(path.parent.iterdir()) == {path}
+
+
+@DARWIN
+def test_disk_space_and_dry_run_do_not_stage(apfs, monkeypatch):
+    path = attachment(apfs[0])
+    before = path.stat()
+    left = path.with_name(f".{path.name}.apfs-slim")
+    left.touch()
+    work = path.parent / ".apfs-slim-abandoned"
+    work.mkdir()
+    (work / "part").touch()
+    monkeypatch.setattr(session_slim.shutil, "disk_usage", lambda _path: SimpleNamespace(free=256 * 1024 * 1024 - 1))
+
+    def forbidden(*_args):
+        pytest.fail("dry run or low disk space reached the compressor")
+
+    monkeypatch.setattr(session_slim, "_run_compressor", forbidden)
+    dry = compress(apfs, dry_run=True)
+    assert dry["ended"] == "dry_run" and dry["scanned"] == 1 and left.exists() and work.exists()
+    assert compress(apfs)["compressed"] == 0
+    assert set(path.parent.iterdir()) == {path} and path.stat() == before
+
+
+@DARWIN
+@pytest.mark.parametrize("bad_stage", ["too-small", "too-little-saving", "missing", "failed"])
+def test_failed_or_insufficient_stage_does_not_replace(apfs, monkeypatch, bad_stage):
+    path = attachment(apfs[0])
+    before = path.stat()
+    native = session_slim.run_argv
+
+    def stage(argv, **kwargs):
+        draft = Path(argv[-1])
+        if bad_stage == "too-small":
+            Path(argv[-2]).with_name("short").write_bytes(COMPRESSIBLE[:80000])
+            argv[-2] = str(path.with_name("short"))
+            try:
+                return native(argv, **kwargs)
+            finally:
+                path.with_name("short").unlink()
+        if bad_stage == "too-little-saving":
+            shutil = session_slim.shutil
+            shutil.copyfile(path, draft)
+            os.chflags(draft, stat.UF_COMPRESSED)
+            return SimpleNamespace(timed_out=False, returncode=0)
+        if bad_stage == "failed":
+            draft.write_bytes(b"incomplete")
+        return SimpleNamespace(timed_out=False, returncode=1 if bad_stage == "failed" else 0, stderr=b"test failure")
+
+    monkeypatch.setattr(session_slim, "run_argv", stage)
+    report = compress(apfs)
+    assert report["failed"] == int(bad_stage != "too-little-saving")
+    assert report["skipped_incompressible"] == int(bad_stage == "too-little-saving")
+    assert report["compressed"] == 0 and report["saved_bytes"] == 0
+    assert path.stat().st_ino == before.st_ino and path.read_bytes() == COMPRESSIBLE
+    assert set(path.parent.iterdir()) == {path}
+
+
+@DARWIN
+@pytest.mark.parametrize("which", ["producer", "consumer"])
+def test_tar_pipeline_requires_both_processes_to_succeed(apfs, monkeypatch, which):
+    # A random .jsonl of at least 4 MiB takes the tar fallback when ditto cannot compress it.
+    path = attachment(apfs[0], data=random.Random(19).randbytes(4 * 1024 * 1024))
+    before = path.stat()
+    command = session_slim._TAR_PIPE
+    # The producer may write the entire archive and still fail; a good extracted file cannot excuse it.
+    if which == "producer":
+        command = "( " + command.replace(" | ", "; exit 7 ) | ", 1)
+    else:
+        command += "; exit 7"
+    monkeypatch.setattr(session_slim, "_TAR_PIPE", command)
+    commands = record_compressors(monkeypatch)
+    report = compress(apfs)
+    assert commands == ["ditto", "bash"] and report["failed"] == 1 and report["compressed"] == 0
+    assert path.stat().st_ino == before.st_ino and set(path.parent.iterdir()) == {path}
+
+
+@DARWIN
+def test_sweep_passes_a_bounded_timeout_and_stops_on_expiry(apfs, monkeypatch):
+    path = attachment(apfs[0])
+    attachment(apfs[0], "tool-results/output")
+    called = []
+
+    def expire(argv, *, timeout, **kwargs):
+        called.append(timeout)
+        Path(argv[-1]).touch()
+        return SimpleNamespace(timed_out=True)
+
+    monkeypatch.setattr(session_slim, "run_argv", expire)
+    report = compress(apfs, max_seconds=2)
+    assert len(called) == 1 and 0 < called[0] <= 2
+    assert (report["ended"], report["scanned"], report["failed"]) == ("budget", 1, 0)
+    assert set(path.parent.iterdir()) == {path}
+
+
+def test_non_darwin_and_nonpositive_min_age_are_noops(apfs, monkeypatch):
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("disabled APFS sweep accessed the filesystem")
+
+    monkeypatch.setattr(session_slim.os, "fwalk", forbidden)
+    monkeypatch.setattr(session_slim.sys, "platform", "linux")
+    assert compress(apfs)["ended"] == "unsupported"
+    monkeypatch.setattr(session_slim.sys, "platform", "darwin")
+    assert compress(apfs, min_age_seconds=0)["ended"] == "disabled"
+
+
+@DARWIN
+def test_cli_apfs_options_and_single_summary(place, capsys):
+    path = attachment(place.parents[1], "tool-results/file")
+    age(path, 7200)
+    before = path.stat()
+    assert main(["--dry-run", "--compress-min-age-seconds", "3600", "--compress-max-seconds", "0"]) == 0
+    reports = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    [report] = [line["apfs_compress"] for line in reports if "apfs_compress" in line]
+    assert (report["ended"], report["scanned"], report["compressed"], report["busy"]) == ("dry_run", 1, 0, 0)
+    assert path.stat() == before
+    assert main(["--compress-min-age-seconds", "3600", "--compress-max-seconds", "0"]) == 0
+    assert path.stat().st_flags & stat.UF_COMPRESSED
+    with pytest.raises(SystemExit, match="2"):
+        main(["--compress-max-seconds", "-1"])
+    assert "compression time limit must be non-negative" in capsys.readouterr().err

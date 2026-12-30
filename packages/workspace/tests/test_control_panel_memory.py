@@ -39,6 +39,7 @@ def test_operations_reach_the_store_with_what_was_sent():
     seen = []
     panel = MemoryPanel(None, call=lambda *given: seen.append(given) or {"ready": True})
     asyncio.run(panel.item({"id": ["mem:1"], "file": ["a"]}))
+    assert {"restore", "purge"} <= set(CHANGES)
     for name in CHANGES:
         assert asyncio.run(panel.change(name)({"x": 1})).status == 200
     assert seen == [("item", {"id": "mem:1", "file": "a"}), *((name, {"x": 1}) for name in CHANGES)]
@@ -73,3 +74,14 @@ def test_every_code_of_the_store_has_a_text():
 def test_an_outdated_edit_answers_with_the_present_state():
     reply = run(raising(Refused("changed")))
     assert reply.status == 409 and reply.body["state"] == {"ready": True, "fresh": True}
+
+
+@pytest.mark.parametrize("operation", ["restore", "purge", "undo"])
+def test_a_stale_manual_action_answers_with_current_state(operation):
+    reply = run(raising(Refused("changed")), operation)
+    assert reply.status == 409 and reply.body["state"]["fresh"]
+
+
+def test_restore_conflict_names_the_existing_skill():
+    reply = run(raising(Refused("skill_restore_conflict", name="plots")), "restore")
+    assert reply.status == 409 and "已" in reply.body["detail"] and "plots" in reply.body["detail"]

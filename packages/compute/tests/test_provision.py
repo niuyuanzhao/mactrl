@@ -218,6 +218,8 @@ class _Lean:
             if cmd[1:3] == ["toolchain", "install"]:
                 self._toolchain(cmd[3].split(":", 1)[1])
         elif cmd[1:] == ["exe", "cache", "get"]:
+            cache_dir = Path((kwargs.get("env") or {})["MATHLIB_CACHE_DIR"])
+            (cache_dir / "sample.ltar").write_bytes(b"archive")
             self._mathlib(Path(kwargs["cwd"]), pinned_lean_tag(kwargs["cwd"]))
         elif cmd[1:] == ["--version"]:
             return _done(cmd, "Lean (version 4.37.1)\n")
@@ -255,6 +257,10 @@ def test_lean_always_moves_to_the_newest_release(tmp_path: Path) -> None:
     assert lean.calls[-2][1:] == ["default", "leanprover/lean4:v4.38.0"]
     assert lean.calls[-1][1:] == ["toolchain", "uninstall", "leanprover/lean4:v4.37.1"], "one toolchain stays"
     assert all("LEAN_PATH" not in env for env in lean.envs if env.get("MATHLIB_NO_CACHE_ON_UPDATE") == "1")
+    cache_envs = [env["MATHLIB_CACHE_DIR"] for cmd, env in zip(lean.calls, lean.envs) if cmd[1:] == ["exe", "cache", "get"]]
+    assert len(cache_envs) == 1
+    assert Path(cache_envs[0]).parent == lean.sandbox.parent and not Path(cache_envs[0]).exists()
+    assert all("MATHLIB_CACHE_DIR" not in env for cmd, env in zip(lean.calls, lean.envs) if cmd[1:] != ["exe", "cache", "get"])
 
 
 def test_lean_is_set_right_again_when_something_moved_its_mathlib(tmp_path: Path) -> None:

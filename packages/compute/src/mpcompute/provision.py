@@ -391,7 +391,17 @@ def sync_lean(
         write_file_locked(stage / "lean-toolchain", f"leanprover/lean4:{wanted}\n".encode())
         write_file_locked(stage / "lakefile.toml", _LAKEFILE_TEMPLATE.format(tag=wanted).encode())
         for what, *argv in steps:
-            proc = runner(argv, cwd=stage, env=child_env, timeout=3600.0, max_output_bytes=8 * 1024 * 1024)
+            if what == "Mathlib cache download":
+                with tempfile.TemporaryDirectory(prefix=".mathlib-cache-", dir=where.parent) as mathlib_cache:
+                    proc = runner(
+                        argv,
+                        cwd=stage,
+                        env={**child_env, "MATHLIB_CACHE_DIR": mathlib_cache},
+                        timeout=3600.0,
+                        max_output_bytes=8 * 1024 * 1024,
+                    )
+            else:
+                proc = runner(argv, cwd=stage, env=child_env, timeout=3600.0, max_output_bytes=8 * 1024 * 1024)
             if proc.timed_out or proc.returncode != 0:
                 return phase_result_dict("lean", "failed", message=f"{what} failed: {_tail(proc)}. In use: {ready}.")
         probe = LeanSnippetVerifier(stage, executable=str(toolchain / "bin" / "lean"), runner=runner, elan_home=elan_home)

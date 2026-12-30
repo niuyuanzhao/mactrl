@@ -248,6 +248,9 @@ def icloud_declaration(ctx: SetupContext) -> SettingsDeclaration:
 
 
 def memory_declaration(ctx: SetupContext) -> SettingsDeclaration:
+    """Install memory hooks and describe the scheduler using its actual thresholds."""
+    from .memory_review import MESSAGES, STEPS
+
     command = ctx.command(MEMORY_COMMAND, "hook")
     return SettingsDeclaration(
         owner="memory", title="个人记忆",
@@ -255,10 +258,10 @@ def memory_declaration(ctx: SetupContext) -> SettingsDeclaration:
         markers=ctx.markers("memory", f"/{MEMORY_COMMAND} hook"),
         permissions=PermissionRules(allow=("mcp__memory__*",)),
         labels={"SessionStart": "开会话 → 送入在这里成立的规矩", "UserPromptSubmit": "发消息 → 补上刚提到的事的规矩",
-                "Stop": "每攒够十句或十步 → 后台回顾一次"},
+                "Stop": f"攒够 {MESSAGES} 条用户消息或 {STEPS} 个模型步骤 → 可触发后台回顾"},
         why={"SessionStart": "按用户、本机、当前项目三个确定的条件从本机数据库取规矩和技能目录，不调用模型。",
-             "UserPromptSubmit": "只在消息提到新的对象或工作类型时补几条，同一会话不重复；你一发消息，正在跑的后台回顾就停下。",
-             "Stop": "由会话的隐藏分身回看这段工作，把学到的写进记忆和技能；它只能用记忆工具。"},
+             "UserPromptSubmit": "只补与新消息相关的记忆；新消息取消旧回顾，明确说「不要记住」时也跳过本轮回顾。",
+             "Stop": "以不保存为默认，只回顾有长期价值的内容。可用 memory_auto_review: false 暂停，不影响手动记忆。"},
         risk_off={"SessionStart": "新会话不再自动知道已经定下的规矩，仍可用记忆工具查。",
                   "UserPromptSubmit": "换话题时不再自动补规矩，后台回顾也不会给你的新消息让路。",
                   "Stop": "不再从做完的工作里自动学习；明说「记住」时仍会保存。"},

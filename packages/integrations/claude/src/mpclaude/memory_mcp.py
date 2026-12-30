@@ -172,7 +172,9 @@ def create_memory_mcp_server(
 
     for tool, notes in ((memory_explore, _READ), (memory_save, _WRITE), (memory_except, _WRITE), (memory_retire, _WRITE),
                         (memory_rollback, _WRITE), (skills_list, _READ), (skill_view, _READ), (skill_manage, _WRITE), (session_search, _READ)):
-        server.add_tool(_explained(tool), name=tool.__name__, description=(tool.__doc__ or "").strip(), annotations=notes)
+        # Some routes do not expose ToolSearch. Eagerly declare memory without changing other servers' deferral.
+        server.add_tool(_explained(tool), name=tool.__name__, description=(tool.__doc__ or "").strip(), annotations=notes,
+                        meta={"anthropic/alwaysLoad": True})
     return server
 
 

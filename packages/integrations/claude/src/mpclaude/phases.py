@@ -15,7 +15,7 @@ from typing import Any
 
 from mpcore.plugin_manifest import phase_result_dict
 
-from . import claude_audit, claude_setup, knowledge_location, mcp, memory_store, memory_sync
+from . import claude_audit, claude_setup, knowledge_location, mcp, memory_review, memory_store, memory_sync
 from .claude_profile import SetupContext, declarations, default_bin_dir, stage_kill_guard_hook
 from .integration_settings import ClaudeIntegrationSettings, resolve_settings
 from .memory_hooks import SKILLS_DIR
@@ -164,14 +164,24 @@ def run_memory_phase(profile: Any, *, dry_run: bool, remove: bool = False) -> Re
     """Personal memory: the local store, its synchronized folder, the hooks and the MCP server.
 
     Without ``memory_dir`` in the settings, or with ``remove``, hooks and server go and everything stored stays.
+    ``memory_auto_review`` applies to the local scheduler, not to the synchronized store or interactive tools.
     """
     settings = resolve_settings(profile)
     folder = None if remove else settings.memory_dir
     actions: list[str] = []
     if folder is not None:
-        actions, problem = _prepare_memory(memory_store.state_folder(), folder, dry_run=dry_run)
+        state = memory_store.state_folder()
+        actions, problem = _prepare_memory(state, folder, dry_run=dry_run)
         if problem:
             return _result("failed", problem, actions=actions)
+        try:
+            review_changed = memory_review.configure_auto_review(state, settings.memory_auto_review, dry_run=dry_run)
+        except (OSError, ValueError) as exc:
+            return _result("failed", str(exc), actions=actions)
+        if review_changed:
+            mode = "enable" if settings.memory_auto_review else "pause"
+            state_label = "enabled" if settings.memory_auto_review else "paused"
+            actions.append(f"would {mode} automatic memory reviews" if dry_run else f"automatic memory reviews: {state_label}")
     path = config_dir() / "settings.json"
     reconciler = SettingsReconciler(path, declarations(setup_context(settings), only=("memory",)), rotate_dir=path.parent / "mp-settings-backups")
     report = reconciler.remove(check=dry_run) if folder is None else reconciler.apply(check=dry_run)

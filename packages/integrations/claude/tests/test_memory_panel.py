@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from mpclaude.memory_panel import call
+from mpclaude.memory_panel import CHANGES, call
 from mpclaude.memory_store import DB_NAME, MACHINE_FILE, Anchors, MemoryChanged, MemoryRefused, MemoryStore, Source
 from mpclaude.memory_sync import MemoryConflict, back_up, lineage
 
@@ -34,6 +34,10 @@ def page(tmp_path):
 def only(answer):
     (entry,) = answer["entries"]
     return entry
+
+
+def undo_ref(change):
+    return {key: change[key] for key in ("id", "token")}
 
 
 def edited(entry, **changes):
@@ -78,7 +82,7 @@ def test_ending_and_bringing_back(page):
     entry = only(page("overview"))
     shown = page("retire", id=entry["id"], base=entry["updated"])
     assert shown["entries"] == [] and shown["changes"][0]["ended"] and shown["changes"][0]["can_undo"] and not shown["changes"][1]["can_undo"]
-    assert only(page("undo", target=entry["id"]))["title"] == "Seeds"
+    assert only(page("undo", **undo_ref(shown["changes"][0])))["title"] == "Seeds"
     assert [change["can_undo"] for change in page("overview")["changes"]] == [False, False, True]
 
 
@@ -116,7 +120,7 @@ def test_skills_by_hand(page):
     shown = page("skill", action="create", name="plots", content=SKILL)
     assert [(skill["name"], skill["cues"]) for skill in shown["skills"]] == [("plots", ["task_kind:figure"])]
     item = page("item", id="skill:plots")
-    page("skill", name="plots", content=SKILL + "2. Then the height.\n", base=item["base"])
+    previous = page("skill", name="plots", content=SKILL + "2. Then the height.\n", base=item["base"])["changes"][0]
     with pytest.raises(MemoryChanged):
         page("skill", name="plots", content=SKILL, base=item["base"])
     with MemoryStore(page.state) as store:
@@ -127,10 +131,16 @@ def test_skills_by_hand(page):
     assert note["files"] == ["references/a.md"] and note["content"] == "one"
     shown = page("skill", name="plots", file="references/a.md", content="two", base=note["base"])
     assert (shown["changes"][0]["target"], shown["changes"][0]["file"], shown["changes"][0]["can_undo"]) == ("skill:plots", "references/a.md", True)
-    page("undo", target="skill:plots")
+    assert [c["id"] for c in shown["changes"] if c["target"] == "skill:plots" and c["can_undo"]] == [shown["changes"][0]["id"]]
+    with pytest.raises(MemoryChanged):
+        page("undo", **undo_ref(previous))
+    assert page("item", id="skill:plots", file="references/a.md")["content"] == "two"
+    page("undo", **undo_ref(shown["changes"][0]))
     assert page("item", id="skill:plots", file="references/a.md")["content"] == "one"
-    assert page("skill", action="delete", name="plots", base=page("item", id="skill:plots")["base"])["skills"] == []
-    assert [skill["name"] for skill in page("undo", target="skill:plots")["skills"]] == ["plots"]
+    skill = page("overview")["skills"][0]
+    retired = page("skill", action="retire", name="plots", base=skill["base"])
+    assert retired["skills"] == []
+    assert [skill["name"] for skill in page("undo", **undo_ref(retired["changes"][0]))["skills"]] == ["plots"]
 
 
 def test_skill_files_edited_outside_are_shown(page):
@@ -164,3 +174,51 @@ def test_a_conflict_is_settled_either_way_and_nothing_is_lost(page, tmp_path):
     assert not shown["copy"]["blocked"] and lineage((page.cloud / DB_NAME).read_bytes())[0] == theirs
     with pytest.raises(ValueError):
         page("settle", keep="both")
+
+
+def test_retired_items_and_archives_are_not_limited_by_recent_history(page):
+    entry = only(page("overview"))
+    assert "why" in entry["search_text"] and "三个种子" in entry["search_text"]
+    retired = page("retire", id=entry["id"], base=entry["updated"])
+    skill = page("skill", action="create", name="plots", content=SKILL)["skills"][0]
+    page("skill", action="retire", name=skill["name"], base=skill["base"])
+    with MemoryStore(page.state) as store:
+        for n in range(CHANGES + 1):
+            store.save(ALPHA, title=f"Entry {n}", summary="later", requires=["user:owner"])
+    seen = page("overview")
+    assert not any(c["target"] in (entry["id"], "skill:plots") for c in seen["changes"])
+    assert [e["id"] for e in seen["retired"]] == [entry["id"]]
+    assert page("item", id=entry["id"])["body"] == "why"
+    assert page("overview")["retired"] == seen["retired"]
+    with pytest.raises(MemoryChanged):
+        page("restore", id=entry["id"], base=entry["updated"])
+    updated = retired["retired"][0]["updated"]
+    restored = page("restore", id=entry["id"], base=updated)
+    assert restored["retired"] == [] and restored["changes"][0]["action"] == "restore"
+    with pytest.raises(MemoryChanged):
+        page("undo", **undo_ref(retired["changes"][0]))
+    with pytest.raises(MemoryChanged):
+        page("purge", id=entry["id"], base=updated)
+    current = next(e for e in restored["entries"] if e["id"] == entry["id"])
+    with pytest.raises(MemoryRefused, match="exactly one"):
+        page("purge", id=current["id"], name="plots", base=current["updated"])
+    purged = page("purge", id=current["id"], base=current["updated"])
+    assert not any(c["target"] == entry["id"] for c in purged["changes"])
+    archived = seen["archived_skills"][0]
+    restored = page("restore", handle=archived["handle"], base=archived["base"])
+    assert restored["archived_skills"] == [] and [s["name"] for s in restored["skills"]] == ["plots"]
+    with pytest.raises(MemoryRefused, match="action"):
+        page("skill", action="unknown", name="plots", base=page("item", id="skill:plots")["base"], content=SKILL + "No.\n")
+    assert page("item", id="skill:plots")["content"] == SKILL
+
+
+def test_undo_never_crosses_to_a_different_backup_with_reused_numbers(page, tmp_path):
+    old = page("overview")["changes"][0]
+    with MemoryStore(tmp_path / "different-store", create=True) as store:
+        store.save(ALPHA, title="Unrelated", summary="Keep it", requires=["user:owner"])
+        back_up(store, page.cloud, force=True)
+    current = page("settle", keep="copy")["changes"][0]
+    assert old["id"] == current["id"] and old["token"] != current["token"]
+    with pytest.raises(MemoryChanged):
+        page("undo", **undo_ref(old))
+    assert only(page("overview"))["title"] == "Unrelated"

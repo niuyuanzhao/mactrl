@@ -13,13 +13,17 @@ const STRINGS = Object.freeze({
   skills: '技能',
   changes: '改动',
   search: '搜索标题和内容',
+  active: '使用中',
+  retired: '已停用',
+  noRetiredEntries: '没有已停用的条目。',
+  noRetiredSkills: '没有已停用的技能。',
   allScopes: '全部范围',
   add: '+ 新建',
   notReady: '个人记忆没有启用。在 Claude 集成配置（integration.yaml）里写上 memory_dir，再运行 mactrl sync --only claude-memory。',
   unreachable: '工作台服务不可达',
   http: (status) => `HTTP ${status}`,
   noEntries: '还没有记下任何内容。Claude 会在你定下规矩时记下，你也可以自己新建。',
-  noMatch: '没有符合的条目。',
+  noMatch: '没有符合的结果。',
   noSkills: '还没有技能。做完一类活之后，Claude 会把做法整理成技能。',
   noChanges: '还没有改动。',
   blocked: 'iCloud 里的备份来自另一份或更新的记忆库，备份已停下。两份都会留着，选一份继续用：',
@@ -36,13 +40,17 @@ const STRINGS = Object.freeze({
   pinned: '固定',
   stale: '很久没用到',
   archived: '已归档',
-  archivedTitle: '太久没用到，不再自动送出；搜索或打开后恢复',
+  archivedTitle: '太久没用到，不再自动送给 Claude。可手动恢复。',
   except: (label) => `${label} 除外`,
   more: '详情',
   less: '收起',
   edit: '编辑',
   retire: '停用',
-  retireAsk: '停用这条？可在「改动」里撤回',
+  retireAsk: '停用后不再送给 Claude，可随时恢复',
+  restore: '恢复',
+  removeEntry: '删除',
+  purge: '永久删除',
+  purgeAsk: '永久删除此条及历史记录，无法撤回',
   quote: '你的原话',
   from: (project) => `来自 ${project}`,
   body: '细节',
@@ -74,10 +82,10 @@ const STRINGS = Object.freeze({
   present: (text) => `现在的内容：${text}`,
   again: '再按一次「保存」就换成你写的。',
   // skills
-  open: '打开',
   file: '文件',
-  remove_skill: '删除',
-  removeSkillAsk: (name) => `删除技能 ${name}？可在「改动」里撤回`,
+  skillAway: '暂时读不到技能文件',
+  retireSkillAsk: (name) => `停用技能「${name}」？停用后可随时恢复。`,
+  purgeSkillAsk: (name) => `永久删除技能「${name}」的文件和改动记录，无法撤回。`,
   skillName: '名称（小写字母、数字、连字符）',
   skillTemplate: '---\nname: \ndescription: Use when …\nscopes: []\n---\n\n1. ',
   // changes
@@ -85,8 +93,8 @@ const STRINGS = Object.freeze({
   undone: '已撤回',
   who: { user: '你', agent: 'Claude', review: '后台回顾', tidy: '自动整理', sync: '同步' },
   did: {
-    save: '改了', retire: '停用', except: '加了例外', rollback: '撤回', widen: '合并成更通用的一条', create: '新建技能',
-    patch: '改了技能', write_file: '写了技能文件', remove_file: '删了技能文件', delete: '删了技能',
+    save: '改了', retire: '停用', restore: '恢复', except: '加了例外', rollback: '撤回', widen: '合并成更通用的一条', create: '新建技能',
+    patch: '改了技能', write_file: '写了技能文件', remove_file: '删了技能文件', delete: '停用技能',
   },
   saved: '记下',
   replaced: '被新的一条取代',
@@ -118,6 +126,7 @@ export function createMemoryPage(kit) {
   const OBS_KEY = 'memory:load';
   let data = null;            // the server's overview, never edited locally
   let mode = 'entries';
+  const status = { entries: 'active', skills: 'active' };
   let scope = '';
   let query = '';
   let editor = null;          // {id, node}: the open form, kept across repaints
@@ -128,6 +137,8 @@ export function createMemoryPage(kit) {
   const scopes = () => new Map(data.scopes.map((s) => [s.id, s]));
   const label = (id) => scopes().get(id)?.label ?? id.slice(id.indexOf(':') + 1);
   const named = (id) => [TYPES[typeOf(id)], label(id)].filter(Boolean).join(' ');
+  const retiredEntries = () => data.retired ?? [];
+  const archivedSkills = () => data.archived_skills ?? [];
   const homeOf = (entry) => [...entry.requires].sort((a, b) => HOME_ORDER.indexOf(typeOf(a)) - HOME_ORDER.indexOf(typeOf(b)))[0];
 
   // -- reading ---------------------------------------------------------------------------------------------
@@ -166,6 +177,13 @@ export function createMemoryPage(kit) {
         paint();
       },
     });
+  }
+
+  function action(label, operation, payload, ask = '') {
+    const control = button(label, 'cmore', '', async () => {
+      if (!ask || await kit.askInline(control, ask)) await write(operation, payload, control);
+    });
+    return control;
   }
 
   // -- building blocks -------------------------------------------------------------------------------------
@@ -255,7 +273,7 @@ export function createMemoryPage(kit) {
 
   // A form in place of a row (or on top for a new one). `collect` returns the body of the write, `present` the
   // value stored now, which the next save is then based on.
-  function openForm(id, operation, fields, collect, { base, present, extra = [] } = {}) {
+  function openForm(id, operation, fields, collect, { base, present } = {}) {
     const node = el('div', 'mform');
     const why = el('div', 'cbad');
     why.hidden = true;
@@ -270,7 +288,7 @@ export function createMemoryPage(kit) {
       },
       done() { editor = null; },
     }));
-    actions.append(...extra, button(STRINGS.cancel, '', '', () => { editor = null; paint(); }), save);
+    actions.append(button(STRINGS.cancel, '', '', () => { editor = null; paint(); }), save);
     node.append(...fields, why, actions);
     editor = { id, node };
     paint();
@@ -332,19 +350,20 @@ export function createMemoryPage(kit) {
     return box;
   }
 
-  function entryRow(entry, home) {
+  function entryRow(entry, home, retired) {
     if (editor?.id === entry.id) return editor.node;
     const row = el('div', 'ment');
     const top = el('div', 'ctop');
     top.appendChild(el('div', 'cnm', entry.title));
-    if (entry.pinned) top.appendChild(tag(STRINGS.pinned, STRINGS.pinHint));
-    if (entry.state !== 'active') top.appendChild(tag(STRINGS[entry.state], entry.state === 'archived' ? STRINGS.archivedTitle : '', 'warn'));
+    if (!retired && entry.pinned) top.appendChild(tag(STRINGS.pinned, STRINGS.pinHint));
+    if (!retired && entry.state !== 'active') top.appendChild(tag(STRINGS[entry.state], entry.state === 'archived' ? STRINGS.archivedTitle : '', 'warn'));
     row.append(top, el('div', 'mtext', entry.summary));
     const foot = el('div', 'mfoot');
     const where = el('div', 'mtags');
     where.appendChild(el('span', 'mday', shortTime(entry.updated)));
     for (const id of entry.requires) if (id !== home) where.appendChild(tag(named(id) || label(id)));
     for (const id of entry.excepts) where.appendChild(tag(STRINGS.except(named(id) || label(id))));
+    const payload = { id: entry.id, base: entry.updated };
     const shown = details.has(entry.id);
     const acts = el('div', 'macts');
     acts.append(
@@ -352,12 +371,14 @@ export function createMemoryPage(kit) {
         if (shown) { details.delete(entry.id); paint(); return; }
         void withDetail(entry, (detail) => { details.set(entry.id, detail); paint(); });
       }),
-      button(STRINGS.edit, 'cmore', '', () => void withDetail(entry, (detail) => editEntry(entry, detail))),
     );
-    const end = button(STRINGS.retire, 'cmore', '', async () => {
-      if (await kit.askInline(end, STRINGS.retireAsk)) await write('retire', { id: entry.id, base: entry.updated }, end);
-    });
-    acts.appendChild(end);
+    if (retired) acts.appendChild(action(STRINGS.restore, 'restore', payload));
+    else {
+      acts.appendChild(button(STRINGS.edit, 'cmore', '', () => void withDetail(entry, (detail) => editEntry(entry, detail))));
+      if (entry.state === 'archived') acts.appendChild(action(STRINGS.restore, 'restore', payload));
+      acts.appendChild(action(STRINGS.retire, 'retire', payload, STRINGS.retireAsk));
+    }
+    acts.appendChild(action(retired ? STRINGS.purge : STRINGS.removeEntry, 'purge', payload, STRINGS.purgeAsk));
     foot.append(where, acts);
     row.appendChild(foot);
     if (shown) row.appendChild(detailBlock(details.get(entry.id)));
@@ -375,10 +396,18 @@ export function createMemoryPage(kit) {
 
   function paintEntries() {
     const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-    const rows = data.entries.filter((e) => (!scope || e.requires.includes(scope))
-      && words.every((w) => `${e.title}\n${e.summary}\n${e.requires.map(named).join(' ')}`.toLowerCase().includes(w)));
+    const retired = status.entries === 'retired';
+    const current = retired ? retiredEntries() : data.entries;
+    const scopeNames = scopes();
+    const rows = current.filter((e) => {
+      if (scope && !e.requires.includes(scope)) return false;
+      if (!words.length) return true;
+      const names = [...e.requires, ...e.excepts, ...e.cues].flatMap((id) => [named(id), ...(scopeNames.get(id)?.names ?? [])]);
+      const searchable = [e.title, e.summary, e.search_text, ...names].join('\n').toLowerCase();
+      return words.every((word) => searchable.includes(word));
+    });
     if (editor?.id === 'new') { const c = kit.card({ title: STRINGS.add.slice(2), tag: 'div', titleTag: 'div' }).node; c.appendChild(editor.node); list.appendChild(c); }
-    if (!rows.length && !editor) { list.appendChild(el('div', 'empty', data.entries.length ? STRINGS.noMatch : STRINGS.noEntries)); return; }
+    if (!rows.length && !editor) { list.appendChild(el('div', 'empty', current.length ? STRINGS.noMatch : retired ? STRINGS.noRetiredEntries : STRINGS.noEntries)); return; }
     const groups = new Map();
     for (const entry of rows) {
       const home = scope || homeOf(entry);
@@ -392,7 +421,7 @@ export function createMemoryPage(kit) {
       if (s && home !== 'user:owner') extras.push(button(STRINGS.names, 'cmore', STRINGS.namesHint, () => editNames(s)));
       const c = kit.card({ title: named(home), tag: 'div', titleTag: 'div', headerExtras: extras }).node;
       if (editor?.id === `names:${home}`) c.appendChild(editor.node);
-      for (const entry of members) c.appendChild(entryRow(entry, home));
+      for (const entry of members) c.appendChild(entryRow(entry, home, retired));
       list.appendChild(c);
     }
   }
@@ -409,16 +438,10 @@ export function createMemoryPage(kit) {
     text.classList.add('mcode');
     text.spellcheck = false;
     const files = choice([{ items: [MAIN_FILE, ...item.files].map((f) => [f, f]) }], item.file, (f) => void openSkill(name, f === MAIN_FILE ? '' : f));
-    const drop = button(STRINGS.remove_skill, '', '', async () => {
-      if (await kit.askInline(drop, STRINGS.removeSkillAsk(name))) {
-        await write('skill', { name, action: 'delete', base: item.base }, drop, { done() { editor = null; } });
-      }
-    });
     openForm(`skill:${name}`, 'skill', [field(STRINGS.file, files), text],
       () => ({ name, file: item.file === MAIN_FILE ? '' : item.file, content: text.value }),
       {
         base: item.base,
-        extra: item.file === MAIN_FILE ? [drop] : [],
         present: async () => { const now = await api.getJson(at); return now.ok ? { base: now.data.base } : null; },
       });
   }
@@ -434,20 +457,31 @@ export function createMemoryPage(kit) {
 
   function paintSkills() {
     const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-    const rows = data.skills.filter((s) => words.every((w) => `${s.name}\n${s.description}`.toLowerCase().includes(w)));
+    const retired = status.skills === 'retired';
+    const current = retired ? archivedSkills() : data.skills;
+    const rows = current.filter((s) => words.every((w) => `${s.name}\n${s.description}`.toLowerCase().includes(w)));
     if (editor?.id === 'new') { const c = kit.card({ title: STRINGS.add.slice(2), tag: 'div', titleTag: 'div' }).node; c.appendChild(editor.node); list.appendChild(c); }
-    if (!rows.length && !editor) { list.appendChild(el('div', 'empty', data.skills.length ? STRINGS.noMatch : STRINGS.noSkills)); return; }
+    if (!rows.length && !editor) { list.appendChild(el('div', 'empty', current.length ? STRINGS.noMatch : retired ? STRINGS.noRetiredSkills : STRINGS.noSkills)); return; }
     for (const s of rows) {
       const editing = editor?.id === `skill:${s.name}`;
-      const c = kit.card({ title: s.name, tag: 'div', titleTag: 'div', headerExtras: [
-        el('span', 'mday', shortTime(s.updated)),
-        ...(editing ? [] : [button(STRINGS.open, 'cmore', '', () => void openSkill(s.name))]),
-      ] }).node;
+      const c = kit.card({ title: s.name, tag: 'div', titleTag: 'div', headerExtras: [el('span', 'mday', shortTime(s.updated))] }).node;
       if (editing) { c.classList.add('mwide'); c.appendChild(editor.node); } else {
-        c.appendChild(el('div', 'mtext', s.description));
+        const foot = el('div', 'mfoot');
         const where = el('div', 'mtags');
-        for (const id of s.cues) where.appendChild(tag(named(id)));
-        if (where.firstChild) c.appendChild(where);
+        const acts = el('div', 'macts');
+        const payload = { ...(retired ? { handle: s.handle } : { name: s.name }), base: s.base };
+        for (const id of s.cues ?? []) where.appendChild(tag(named(id)));
+        if (!s.base) acts.appendChild(el('span', 'cwhy', STRINGS.skillAway));
+        else {
+          if (retired) acts.appendChild(action(STRINGS.restore, 'restore', payload));
+          else acts.append(
+            button(STRINGS.edit, 'cmore', '', () => void openSkill(s.name)),
+            action(STRINGS.retire, 'skill', { ...payload, action: 'retire' }, STRINGS.retireSkillAsk(s.name)),
+          );
+          acts.appendChild(action(retired ? STRINGS.purge : STRINGS.removeEntry, 'purge', payload, STRINGS.purgeSkillAsk(s.name)));
+        }
+        foot.append(where, acts);
+        c.append(el('div', 'mtext', s.description), foot);
       }
       list.appendChild(c);
     }
@@ -461,7 +495,7 @@ export function createMemoryPage(kit) {
     const did = change.action === 'save' ? (change.ended ? STRINGS.replaced : change.before ? STRINGS.did.save : STRINGS.saved) : STRINGS.did[change.action] ?? change.action;
     top.append(el('div', 'cnm', `${STRINGS.who[change.by] ?? change.by} ${did}「${change.title}」`), el('span', 'mday', shortTime(change.at)));
     if (change.can_undo) {
-      const back = button(STRINGS.undo, 'cmore', '', () => write('undo', { target: change.target }, back));
+      const back = action(STRINGS.undo, 'undo', { id: change.id, token: change.token });
       top.appendChild(back);
     }
     row.appendChild(top);
@@ -494,8 +528,7 @@ export function createMemoryPage(kit) {
     box.appendChild(el('div', 'cbad', STRINGS.blocked));
     const acts = el('div', 'macts');
     for (const [keep, text, ask] of [['local', STRINGS.keepLocal, STRINGS.keepLocalAsk], ['copy', STRINGS.keepCopy, STRINGS.keepCopyAsk]]) {
-      const b = button(text, 'cmore', '', async () => { if (await kit.askInline(b, ask)) await write('settle', { keep }, b); });
-      acts.appendChild(b);
+      acts.appendChild(action(text, 'settle', { keep }, ask));
     }
     box.appendChild(acts);
     return box;
@@ -509,19 +542,29 @@ export function createMemoryPage(kit) {
     }
     bar.appendChild(pick);
     if (mode === 'changes') return bar;
+    const entries = mode === 'entries';
+    const statuses = el('div', 'mstatus');
+    for (const [id, count] of [['active', entries ? data.entries.length : data.skills.length], ['retired', entries ? retiredEntries().length : archivedSkills().length]]) {
+      const b = button(`${STRINGS[id]} ${count}`, 'cp-state', '', () => {
+        if (status[mode] !== id) { status[mode] = id; editor = null; paint(); }
+      });
+      b.setAttribute('aria-pressed', String(status[mode] === id));
+      statuses.appendChild(b);
+    }
+    bar.appendChild(statuses);
     const find = input(query, STRINGS.search);
     find.type = 'search';
     find.setAttribute('aria-label', STRINGS.search);
     find.addEventListener('input', () => { query = find.value; paintList(); });
     bar.appendChild(find);
     if (mode === 'entries') {
-      const used = [...new Set(data.entries.flatMap((e) => e.requires))];
+      const used = [...new Set([...data.entries, ...retiredEntries()].flatMap((e) => e.requires))];
       if (scope && !used.includes(scope)) scope = '';
       const where = choice([{ items: [['', STRINGS.allScopes]] }, ...byType(used)], scope, (value) => { scope = value; paintList(); });
       where.setAttribute('aria-label', STRINGS.requires);
       bar.appendChild(where);
     }
-    bar.appendChild(button(STRINGS.add, 'mgo', '', () => (mode === 'skills' ? newSkill() : editEntry(null, null))));
+    if (status[mode] === 'active') bar.appendChild(button(STRINGS.add, 'mgo', '', () => (mode === 'skills' ? newSkill() : editEntry(null, null))));
     return bar;
   }
 

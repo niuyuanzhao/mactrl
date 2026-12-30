@@ -16,6 +16,9 @@ if [[ -n "${MACTRL_UCP_EGRESS_PROXY:-}" ]]; then
     unset MACTRL_UCP_EGRESS_PROXY
 fi
 
+# Keep MacTeX tools (pdflatex, xelatex, ...) reachable in non-login shells too.
+[[ -d /Library/TeX/texbin ]] && path+=(/Library/TeX/texbin)
+
 # Point shells at the mactrl-managed Rust toolchain when present so `rustc`/`cargo`
 # do not lazily initialize a second copy under ~/.rustup.
 if [[ -z "${RUSTUP_HOME:-}" && -d "$HOME/.local/share/rust/rustup" ]]; then

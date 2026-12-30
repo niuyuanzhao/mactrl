@@ -1,8 +1,7 @@
-"""Learning from finished work: every ten messages or ten model steps, a hidden fork of the session reviews it.
+"""Review finished work at separate user-message and model-step thresholds.
 
-The fork sees the conversation as the session does and may only use the memory server's tools. It is given the live part
-of the session file, so the size of the file does not matter. It ends at once when the user writes again. A review that
-fails or is refused is noted in the log and never repeated.
+A hidden fork reads the live portion of the session and receives only the tools its review kind needs. A new user prompt
+invalidates the fork. Failed or refused reviews are logged and never retried automatically.
 """
 
 from __future__ import annotations
@@ -26,11 +25,12 @@ from mpcore.fs import file_lock, load_json_object, write_json_private
 from mptranscripts.rows import is_own_words
 from mptranscripts.tail import live_start
 
+from .integration_settings import DEFAULT_MEMORY_AUTO_REVIEW
 from .memory_prompts import REVIEW_PROMPTS
 from .settings import config_dir
 
 REVIEW_ENV = "MPCLAUDE_MEMORY_REVIEW"  # set to the reviewed session inside the fork
-MESSAGES, STEPS = 10, 10
+MESSAGES, STEPS = 20, 40
 MAX_MODEL_CALLS = 16
 CANCEL_SECONDS = 2.0
 LOG_NAME = "reviews.jsonl"
@@ -38,9 +38,13 @@ LOG_BYTES = 512 * 1024
 SESSION_FILE_SECONDS = 30 * 24 * 60 * 60
 COPY_SECONDS = 24 * 60 * 60
 _COPIES = "review-"
+_AUTO_REVIEW_SETTINGS = "auto-review.json"
 _SERVER = "mcp__memory__"
-ALLOWED_TOOLS = frozenset(_SERVER + name for name in (
-    "memory_explore", "memory_save", "memory_except", "memory_retire", "skills_list", "skill_view", "skill_manage", "session_search")) | {"ToolSearch"}  # which only loads the descriptions of the others
+_REVIEW_READ = frozenset({"memory_explore", "session_search"})
+_MEMORY_TOOLS = _REVIEW_READ | {"memory_save", "memory_except", "memory_retire"}
+_SKILL_TOOLS = _REVIEW_READ | {"skills_list", "skill_view", "skill_manage"}
+_ALLOWED_TOOLS = {"memory": _MEMORY_TOOLS, "skill": _SKILL_TOOLS, "both": _MEMORY_TOOLS | _SKILL_TOOLS}
+_SKILL_ACTIONS = ("patch", "write_file", "remove_file")
 _MODEL_ENV = re.compile(r"ANTHROPIC_(?:\w+_)?MODEL")
 _LONG_CONTEXT = re.compile(r"\[1m\]$", re.IGNORECASE)
 _SESSION = re.compile(r"[A-Za-z0-9_-]{1,80}")
@@ -55,7 +59,45 @@ def session_file(state: Path, session: str, suffix: str = ".json") -> Path:
     return state / "sessions" / f"{session}{suffix}"
 
 
-# -- counting ------------------------------------------------------------------------------------------------
+# -- scheduling ----------------------------------------------------------------------------------------------
+
+
+def auto_review_enabled(state: Path) -> bool:
+    """Read the applied machine setting without opening the synchronized graph."""
+    settings = load_json_object(state / _AUTO_REVIEW_SETTINGS, missing={})
+    enabled = settings.get("enabled", DEFAULT_MEMORY_AUTO_REVIEW)
+    if not isinstance(enabled, bool):
+        raise ValueError("auto-review state must contain a boolean 'enabled'")
+    return enabled
+
+
+def configure_auto_review(state: Path, enabled: bool, *, dry_run: bool = False) -> bool:
+    """Apply a local pause/resume setting; return whether it changed (or would change)."""
+    if not isinstance(enabled, bool):
+        raise ValueError("auto-review configuration requires a boolean")
+    try:
+        changed = auto_review_enabled(state) != enabled
+    except ValueError:
+        changed = True  # The declarative setting replaces malformed scheduler state.
+    if changed and not dry_run:
+        write_json_private(state / _AUTO_REVIEW_SETTINGS, {"enabled": enabled})
+    return changed
+
+
+def begin_turn(state: Path, session: str, *, veto: bool) -> None:
+    """Publish a new prompt generation and its review veto before cancelling the old fork."""
+    write_json_private(session_file(state, session, ".turn"), {"token": uuid.uuid4().hex, "veto": veto})
+
+
+def review_turn(state: Path, session: str) -> tuple[str, bool]:
+    """Return the current prompt generation and veto, or ('', False) before a prompt is observed."""
+    turn = load_json_object(session_file(state, session, ".turn"), missing=None)
+    if turn is None:
+        return "", False
+    token, veto = turn.get("token"), turn.get("veto")
+    if not isinstance(token, str) or not token or not isinstance(veto, bool):
+        raise ValueError("invalid auto-review turn marker")
+    return token, veto
 
 
 def begin_count(state: Path, session: str, model: str = "") -> None:
@@ -63,10 +105,10 @@ def begin_count(state: Path, session: str, model: str = "") -> None:
     write_json_private(session_file(state, session), {"file": None, "offset": 0, "messages": 0, "steps": 0, "last": "", "model": model})
 
 
-def due_review(state: Path, session: str, transcript: Path) -> str:
-    """Count what a finished turn added; return ``memory``, ``skill``, ``both`` or an empty string.
+def due_review(state: Path, session: str, transcript: Path, *, enabled: bool = True) -> str:
+    """Advance the transcript cursor; return a due kind, or none and reset counters if scheduling is disabled.
 
-    A session that was not counted from its start begins at the present end of its file, which can be very large.
+    An untracked session starts at the current end of its transcript.
     """
     file = session_file(state, session)
     count = load_json_object(file, missing=None, on_invalid="default")
@@ -77,10 +119,10 @@ def due_review(state: Path, session: str, transcript: Path) -> str:
         return ""
     for record in _new_records(transcript, count):
         _count(count, record)
-    memory, skill = count["messages"] >= MESSAGES, count["steps"] >= STEPS
-    if memory:
+    memory, skill = enabled and count["messages"] >= MESSAGES, enabled and count["steps"] >= STEPS
+    if not enabled or memory:
         count["messages"] = 0
-    if skill:
+    if not enabled or skill:
         count["steps"] = 0
     write_json_private(file, count)
     return "both" if memory and skill else "memory" if memory else "skill" if skill else ""
@@ -163,22 +205,30 @@ def _effort_option() -> tuple[str, ...]:
     return ("--effort", effort) if effort in ("low", "medium", "high", "xhigh", "max") else ()
 
 
-def review_command(conversation: str, model: str) -> list[str]:
-    """Arguments of the fork: it continues the conversation, a session id or file, is stored nowhere, exposes only the
-    memory server directly, and asks the gate before every tool.
-    """
-    gate = {"matcher": "", "hooks": [{"type": "command", "command": f"{shlex.quote(sys.executable)} -m mpclaude.memory_hooks gate", "timeout": 10}]}
+def review_command(conversation: str, model: str, kind: str) -> list[str]:
+    """Build the unpersisted fork's arguments and bind the tool gate to a trusted review kind."""
+    tools = _ALLOWED_TOOLS.get(kind)
+    if tools is None:
+        raise ValueError(f"invalid review kind: {kind!r}")
+    command = shlex.join((sys.executable, "-m", "mpclaude.memory_hooks", "gate", "--kind", kind))
+    hook = {"matcher": "", "hooks": [{"type": "command", "command": command, "timeout": 10}]}
     mcp = {"mcpServers": {"memory": {"type": "stdio", "command": sys.executable, "args": ["-m", "mpclaude.memory_mcp"]}}}
-    settings = {"hooks": {"PreToolUse": [gate]}, "env": {"ENABLE_TOOL_SEARCH": "false"}}
+    settings = {"hooks": {"PreToolUse": [hook]}, "env": {"ENABLE_TOOL_SEARCH": "false"}}
+    disallowed = (_ALLOWED_TOOLS["both"] - tools) | {"memory_rollback"}
     return [claude_command(), "-p", "--resume", conversation, "--fork-session", "--no-session-persistence",
-            "--max-turns", str(MAX_MODEL_CALLS),
+            "--max-turns", str(MAX_MODEL_CALLS), "--tools", "",
+            "--disallowedTools", ",".join(_SERVER + tool for tool in sorted(disallowed)),
             "--mcp-config", json.dumps(mcp), "--strict-mcp-config",
             "--settings", json.dumps(settings),
             "--output-format", "stream-json", "--verbose", *_model_option(model), *_effort_option()]
 
 
-def run_review(state: Path, session: str, transcript: Path, directory: str, kind: str) -> dict[str, Any]:
-    """Review one session and log how it ended. Only one review of a session runs at a time."""
+def run_review(state: Path, session: str, transcript: Path, directory: str, kind: str, *, turn: str | None = None) -> dict[str, Any]:
+    """Review one session at a time unless paused, vetoed, or queued for an older prompt; log the outcome."""
+    if kind not in _ALLOWED_TOOLS:
+        raise ValueError(f"invalid review kind: {kind!r}")
+    if turn is None:
+        turn = review_turn(state, session)[0]
     lock = session_file(state, session, ".review")
     lock.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -195,13 +245,27 @@ def run_review(state: Path, session: str, transcript: Path, directory: str, kind
             try:
                 os.ftruncate(held, 0)
                 os.pwrite(held, str(os.getpid()).encode(), 0)
-                with tempfile.TemporaryDirectory(prefix=_COPIES, dir=state) as folder:
-                    outcome = _review(state, session, live_copy(transcript, Path(folder)), directory, kind, stop, cancelled)
+                if blocked := _review_blocked(state, session, turn, cancelled):
+                    outcome = {"ended": blocked}
+                else:
+                    with tempfile.TemporaryDirectory(prefix=_COPIES, dir=state) as folder:
+                        conversation = live_copy(transcript, Path(folder))
+                        if blocked := _review_blocked(state, session, turn, cancelled):
+                            outcome = {"ended": blocked}
+                        else:
+                            outcome = _review(state, session, conversation, directory, kind, stop, cancelled)
             finally:
+                os.ftruncate(held, 0)
                 signal.signal(signal.SIGTERM, previous)
     except BlockingIOError:
         outcome = {"ended": "busy"}
     return note_review(state, session, kind, outcome)
+
+
+def _review_blocked(state: Path, session: str, turn: str, cancelled: Sequence[bool]) -> str:
+    if cancelled or review_turn(state, session) != (turn, False):
+        return "cancelled"
+    return "" if auto_review_enabled(state) else "paused"
 
 
 def live_copy(transcript: Path, folder: Path) -> Path:
@@ -227,8 +291,10 @@ def _review(state: Path, session: str, conversation: Path, directory: str, kind:
     started = time.monotonic()
     model = (load_json_object(session_file(state, session), missing={}, on_invalid="default", default={}) or {}).get("model") or ""
     environment = {name: value for name, value in os.environ.items() if not _SESSION_ENV.fullmatch(name)}
+    if cancelled:
+        return {"ended": "cancelled"}
     process = subprocess.Popen(
-        review_command(str(conversation), model),
+        review_command(str(conversation), model, kind),
         cwd=directory,
         env={**environment, REVIEW_ENV: session, "ENABLE_TOOL_SEARCH": "false", "CLAUDE_PROJECT_DIR": directory},
         text=True,
@@ -310,11 +376,18 @@ def trim_logs(state: Path) -> None:
             shutil.rmtree(folder, ignore_errors=True)
 
 
-def gate(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Answer the fork's ``PreToolUse`` hook: memory tools pass, everything else is refused."""
+def gate(payload: Mapping[str, Any], *, kind: str = "") -> dict[str, Any]:
+    """Decide tool access for a trusted review kind; deny missing kinds and unrecognized operations."""
     name = str(payload.get("tool_name") or "")
+    tool = name.removeprefix(_SERVER)
     arguments = payload.get("tool_input")
-    deleting = name == _SERVER + "skill_manage" and isinstance(arguments, dict) and arguments.get("action") == "delete"
-    allowed = name in ALLOWED_TOOLS and not deleting
-    reason = "memory review" if allowed else ("a review never deletes a skill" if deleting else "a review may only use the memory server's tools")
-    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow" if allowed else "deny", "permissionDecisionReason": reason}}
+    tools = _ALLOWED_TOOLS.get(kind)
+    decision, reason = "deny", "unknown review kind"
+    if tools is not None:
+        if not name.startswith(_SERVER) or tool not in tools:
+            reason = f"tool not permitted for {kind} review"
+        elif tool == "skill_manage" and (not isinstance(arguments, Mapping) or arguments.get("action") not in _SKILL_ACTIONS):
+            reason = "reviews only patch skills or update their supporting files"
+        else:
+            decision, reason = "allow", f"permitted for {kind} review"
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision, "permissionDecisionReason": reason}}

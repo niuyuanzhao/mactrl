@@ -177,3 +177,20 @@ def test_old_session_records_go(store, monkeypatch):
     later(monkeypatch, 40)
     store.read_start(ALPHA, "new")
     assert tidy(store)["sessions"] == 1 and not store.knows("old") and store.knows("new")
+
+
+def test_purge_of_newest_change_propagates_even_without_a_history_row(store, tmp_path):
+    entry = save(store, "Delete me", body="Never leave this text in the next copy.")
+    assert export(store, tmp_path) == ["INDEX.md", "global.md"]
+    assert back_up(store, tmp_path)
+    base = store.db.read(lambda c: c.execute("SELECT updated_ms FROM nodes WHERE id = ?", (entry,)).fetchone()[0])
+    old_id = store.last_change()
+    store.purge(entry, base=base)
+    assert store.summary()["changes"] == 0 and store.last_change() > old_id
+    assert copy_due(store) and back_up(store, tmp_path) and not copy_due(store)
+    assert export(store, tmp_path) == ["INDEX.md", "global.md"] and not (tmp_path / "export" / "global.md").exists()
+    assert restore(tmp_path / "other", tmp_path)
+    with MemoryStore(tmp_path / "other") as other:
+        assert titles(other) == set() and other.summary()["changes"] == 0 and other.last_change() == store.last_change()
+        save(other, "Only new content")
+        assert other.last_change() > store.last_change() and other.last_change() > old_id

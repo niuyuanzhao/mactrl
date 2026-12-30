@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import shutil
 
 from mpclaude.memory_store import MACHINE_FILE, Anchors, MemoryStore, Source
 from test_edge_control_panel_code import _open_panel, _tab
@@ -79,6 +78,9 @@ def test_memory_can_be_found_changed_and_brought_back(edge_workspace, monkeypatc
         search.fill("8 个核")
         expect(rows).to_have_count(1)
         expect(search).to_be_focused()
+        search.fill("图注重复 我的图一律不要标题")
+        expect(rows).to_have_count(1)
+        expect(rows.first).to_contain_text("图不加标题")
         search.fill("")
         pane.get_by_role("combobox", name="适用范围").select_option(label="画图")
         expect(rows).to_have_count(1)
@@ -104,17 +106,41 @@ def test_memory_can_be_found_changed_and_brought_back(edge_workspace, monkeypatc
         expect(form).to_have_count(0)
         expect(rows.first.locator(".mtext").first).to_have_text("图里不写标题，图例放右边。")
 
-        rows.first.get_by_role("button", name="停用").click()
+        rows.first.get_by_role("button", name="停用", exact=True).click()
+        expect(pane.locator(".svc-ask")).to_contain_text("可随时恢复")
         pane.locator(".svc-ask").get_by_role("button", name="确定").click()
-        expect(pane.locator(".ment")).to_have_count(6)
+        expect(rows).to_have_count(0)
+
+        pane.get_by_role("button", name="已停用 1").click()
+        expect(rows.first).to_contain_text("图不加标题")
+        rows.first.get_by_role("button", name="详情").click()
+        expect(rows.first.locator(".mdetail")).to_be_visible()
+        _shot(page, "desktop-retired")
+        rows.first.get_by_role("button", name="恢复").click()
+        expect(rows).to_have_count(0)
+        pane.get_by_role("button", name="使用中 7").click()
+        expect(rows.first).to_contain_text("图不加标题")
+        pane.get_by_role("combobox", name="适用范围").select_option("")
+        expect(rows).to_have_count(7)
 
         pane.get_by_role("button", name="改动", exact=True).click()
-        first = rows.first
-        expect(first).to_contain_text("你 停用「图不加标题」")
+        expect(rows.first).to_contain_text("你 恢复「图不加标题」")
         _shot(page, "changes")
-        first.get_by_role("button", name="撤回").click()
-        pane.get_by_role("button", name="条目 7").click()
-        expect(rows).to_have_count(7)
+        rows.first.get_by_role("button", name="撤回").click()
+        pane.get_by_role("button", name="条目 6").click()
+        pane.get_by_role("button", name="已停用 1").click()
+        purge = rows.first.get_by_role("button", name="永久删除")
+        purge.click()
+        expect(pane.locator(".svc-ask")).to_contain_text("历史记录，无法撤回")
+        _shot(page, "desktop-purge-confirm")
+        pane.locator(".svc-ask").get_by_role("button", name="取消").click()
+        expect(rows).to_have_count(1)
+        purge.click()
+        pane.locator(".svc-ask").get_by_role("button", name="确定").click()
+        expect(rows).to_have_count(0)
+        with MemoryStore(state) as store:
+            assert not store.db.read(lambda c: c.execute("SELECT 1 FROM history WHERE target = ?", (entry,)).fetchone())
+        pane.get_by_role("button", name="使用中 6").click()
 
         pane.get_by_role("button", name="+ 新建").click()
         form = pane.locator(".mform")
@@ -132,7 +158,7 @@ def test_memory_can_be_found_changed_and_brought_back(edge_workspace, monkeypatc
         expect(pane.locator(".svc-rt", has_text="工作类型 周报")).to_contain_text("周报分三段")
 
         pane.get_by_role("button", name="技能 1").click()
-        pane.get_by_role("button", name="打开").click()
+        pane.get_by_role("button", name="编辑").click()
         text = pane.locator(".mcode")
         expect(text).to_have_value(SKILL)
         _shot(page, "skill")
@@ -143,14 +169,48 @@ def test_memory_can_be_found_changed_and_brought_back(edge_workspace, monkeypatc
         expect(pane.locator(".mform")).to_have_count(0)
         assert (cloud / "skills" / "small-tables" / "references" / "units.md").read_text() == "Units go into the head, in brackets.\n"
 
-        phone = ws.open_mobile_page()
+        _shot(page, "desktop-skill-actions")
+        pane.get_by_role("button", name="停用", exact=True).click()
+        expect(pane.locator(".svc-ask")).to_contain_text("small-tables")
+        pane.locator(".svc-ask").get_by_role("button", name="确定").click()
+        pane.get_by_role("button", name="已停用 1").click()
+        pane.get_by_role("button", name="恢复").click()
+        pane.get_by_role("button", name="使用中 1").click()
+        expect(pane.get_by_role("button", name="编辑")).to_be_visible()
+        pane.get_by_role("button", name="删除", exact=True).click()
+        expect(pane.locator(".svc-ask")).to_contain_text("small-tables")
+        pane.locator(".svc-ask").get_by_role("button", name="确定").click()
+        expect(pane.get_by_text("还没有技能。", exact=False)).to_be_visible()
+        assert not (cloud / "skills" / "small-tables").exists()
+
+        phone = ws.open_mobile_page((390, 844))
         _open_panel(phone) if not phone.locator(".cp-overlay").is_visible() else None
         _tab(phone, "memory").click()
-        expect(phone.locator(".cp-memory .ment")).to_have_count(8, timeout=10_000)
-        assert phone.evaluate("document.querySelector('.cp-memory').scrollWidth <= document.querySelector('.cp-memory').clientWidth")
-        small = phone.locator(".cp-memory button:visible").evaluate_all("nodes => nodes.filter((n) => n.getBoundingClientRect().height < 32).map((n) => n.textContent)")
-        assert small == []
+        expect(phone.locator(".cp-memory .ment")).to_have_count(7, timeout=10_000)
+        _assert_touch_targets(phone)
         _shot(phone, "phone")
-        phone.locator(".cp-memory .ment").first.get_by_role("button", name="编辑").click()
+        phone_row = phone.locator(".cp-memory .ment").first
+        phone_row.get_by_role("button", name="删除", exact=True).click()
+        expect(phone.locator(".cp-memory .svc-ask")).to_be_visible()
+        phone.locator(".cp-memory .svc-ask").scroll_into_view_if_needed()
+        _assert_touch_targets(phone)
+        _shot(phone, "phone-purge-confirm")
+        phone.locator(".cp-memory .svc-ask").get_by_role("button", name="取消").click()
+        phone_row.get_by_role("button", name="编辑").click()
         expect(phone.locator(".cp-memory .mform")).to_be_visible()
+        _assert_touch_targets(phone)
         _shot(phone, "phone-edit")
+        (state / "health.json").write_text('{"copy_failures":0,"copy_blocked":true}')
+        phone.locator(".cp-memory").get_by_role("button", name="刷新").click()
+        expect(phone.locator(".mconflict")).to_be_visible()
+        _assert_touch_targets(phone)
+
+
+def _assert_touch_targets(page) -> None:
+    assert page.locator("html").evaluate("node => node.classList.contains('ws-touch-ui')")
+    assert page.locator(".cp-memory").evaluate("node => node.scrollWidth <= node.clientWidth")
+    small = page.locator(".cp-memory :is(button, select, input):visible").evaluate_all("""nodes => nodes.flatMap(node => {
+      const { width, height } = node.getBoundingClientRect();
+      return width < 44 || height < 44 ? [{ title: node.textContent, width, height }] : [];
+    })""")
+    assert small == []

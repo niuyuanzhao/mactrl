@@ -432,6 +432,71 @@ def test_catalog_listings_neutralized_and_user_prose_preserved():
 
 
 @pytest.mark.parametrize("stream", [False, True])
+def test_neon_projects_all_memory_tools_without_exposing_tool_search(tmp_path, stream):
+    # This cross-package contract also runs in the monorepo; Claude's MCP
+    # integration is optional when testing the gateway package standalone.
+    import asyncio
+
+    from mpgateway_harness.agy_compiler import audit_compiled_agy_request
+
+    pytest.importorskip("mcp.server.mcpserver")
+    memory_mcp = pytest.importorskip("mpclaude.memory_mcp")
+    server = memory_mcp.create_memory_mcp_server(tmp_path, tmp_path, memory_mcp.Source(), transcripts=lambda: None)
+    listed = asyncio.run(server.list_tools())
+    args = {
+        "memory_explore": {"query": "example"},
+        "memory_save": {"title": "Example", "summary": "Record this example", "requires": ["project:current"]},
+        "memory_except": {"entry": "mem:example", "scope": "project:current"},
+        "memory_retire": {"entry": "mem:example"},
+        "memory_rollback": {"target": "mem:example"},
+        "skills_list": {},
+        "skill_view": {"name": "example"},
+        "skill_manage": {"action": "patch", "name": "example", "old_string": "old", "new_string": "new"},
+        "session_search": {"query": "example"},
+    }
+    assert {tool.name for tool in listed} == set(args)
+    tr, _, request = _session()
+    request["tools"].append({
+        "name": "ToolSearch", "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}},
+    })
+    # Model the observed Claude Code boundary: only tools marked alwaysLoad
+    # in tools/list are sent in full here. Deferred names alone are not schemas.
+    deferred = ["mcp__other__lookup"]
+    candidates = {}
+    for tool in listed:
+        data = tool.model_dump(by_alias=True)
+        name = f"mcp__memory__{tool.name}"
+        if (data.get("_meta") or {}).get("anthropic/alwaysLoad") is True:
+            candidates[name] = {"name": name, "input_schema": tool.input_schema, "description": tool.description}
+        else:
+            deferred.append(name)
+    request["messages"][0]["content"] = (
+        "<system-reminder>\nThe following deferred tools are available via ToolSearch. "
+        "Their schemas are NOT loaded. Use ToolSearch to load them:\n"
+        + "\n".join(deferred) + "\n</system-reminder>\nCheck the remembered workspace rules."
+    )
+    target = "antigravity/gemini-4-neon-xhigh"
+    baseline = tr.prepare_request(request, target_model=target)
+    decision = tr.prepare_request({**request, "tools": [*request["tools"], *candidates.values()]}, target_model=target)
+    assert baseline.action == decision.action == "forward"
+    active = decision.binding.active_tools
+    expected = {f"mcp_memory_{name}" for name in args}
+    wire = {tool["name"]: tool for tool in decision.body["tools"]}
+    assert set(wire) - {tool["name"] for tool in baseline.body["tools"]} == expected
+    assert decision.body["system"] == baseline.body["system"]
+    assert "ToolSearch" not in wire and "mcp_other_lookup" not in wire
+    assert "ToolSearch" not in decision.body["messages"][0]["content"]
+    audit = audit_compiled_agy_request(decision.body, strict=True, check_user_request_tags=True)
+    assert active.wire_violations(decision.body, audit.violations) == []
+    for name in args:
+        assert wire[f"mcp_memory_{name}"]["input_schema"] == candidates[f"mcp__memory__{name}"]["input_schema"]
+    calls = [_tool(f"mcp_memory_{name}", value, id=f"toolu_{name}") for name, value in args.items()]
+    assert _translate(tr, decision.binding, calls, stream)["content"] == [
+        _tool(f"mcp__memory__{name}", value, id=f"toolu_{name}") for name, value in args.items()
+    ]
+
+
+@pytest.mark.parametrize("stream", [False, True])
 def test_strict_allowlist_drops_client_only_tools_folds_history_and_maps_workflow_and_tasks(stream):
     tr, _, request = _session()
     request["tools"].extend([

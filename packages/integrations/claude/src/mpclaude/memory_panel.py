@@ -14,9 +14,9 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from .memory_hooks import memory_folder, skill_library, undo, upkeep
+from .memory_hooks import memory_folder, skill_library, upkeep
 from .memory_review import recent
-from .memory_skills import SKILL_FILE, SkillLibrary, text_digest
+from .memory_skills import SKILL_FILE, SkillLibrary
 from .memory_store import MACHINE_FILE, MemoryChanged, MemoryNotReady, MemoryRefused, MemoryStore, Source, slug, state_folder
 from .memory_sync import copy_due, health, settle
 
@@ -50,29 +50,36 @@ def call(operation: str, given: Mapping[str, Any] | None = None, *, state: Path 
 
 
 def _overview(store: MemoryStore) -> dict[str, Any]:
+    versions, archived = {}, []
     if (library := skill_library(store)) is not None:
-        with suppress(OSError):  # skill files may have been edited by hand; while the folder is away, show what is known
-            library.sync(store)
+        with suppress(OSError):  # While the folder is away, show known metadata without enabling writes.
+            versions, archived = library.cards(store)
     scopes, entries, skills = store.db.read(lambda c: (
         c.execute("SELECT * FROM nodes WHERE kind = 'scope' AND valid_until IS NULL").fetchall(),
-        c.execute("SELECT * FROM nodes WHERE kind IN ('fact', 'rule') AND valid_until IS NULL ORDER BY pinned DESC, updated_ms DESC").fetchall(),
+        c.execute("SELECT * FROM nodes WHERE kind IN ('fact', 'rule') ORDER BY pinned DESC, updated_ms DESC").fetchall(),
         c.execute("SELECT * FROM nodes WHERE kind = 'skill' AND valid_until IS NULL ORDER BY title").fetchall()))
     links: dict[str, dict[str, list[str]]] = {}
     for src, rel, dst in store.db.read(lambda c: c.execute("SELECT src, rel, dst FROM edges ORDER BY src, rel, dst").fetchall()):
         links.setdefault(src, {}).setdefault(rel, []).append(dst)
     here = f"machine:{slug(_machine(store.state))}"
     folder, report = memory_folder(store), health(store)
+    active, retired = [], []
+    for row in entries:
+        item = {"id": row["id"], "kind": row["kind"], "title": row["title"], "summary": row["summary"], "more": bool(row["body"] or row["source_quote"]),
+                "search_text": f"{row['body']}\n{row['source_quote']}", "pinned": bool(row["pinned"]), "state": row["state"], "updated": row["updated_ms"],
+                "requires": links.get(row["id"], {}).get("REQUIRES", []), "excepts": links.get(row["id"], {}).get("EXCEPT", []),
+                "cues": links.get(row["id"], {}).get("CUE", [])}
+        (active if row["valid_until"] is None else retired).append(item)
     return {
         "ready": True,
         "scopes": [{"id": row["id"], "type": row["scope_type"], "label": scope_label(row), "names": json.loads(row["aliases"]),
                     "here": row["id"] == here, "updated": row["updated_ms"]} for row in scopes],
-        "entries": [{"id": row["id"], "kind": row["kind"], "title": row["title"], "summary": row["summary"], "more": bool(row["body"] or row["source_quote"]),
-                     "pinned": bool(row["pinned"]), "state": row["state"], "updated": row["updated_ms"],
-                     "requires": links.get(row["id"], {}).get("REQUIRES", []), "excepts": links.get(row["id"], {}).get("EXCEPT", []),
-                     "cues": links.get(row["id"], {}).get("CUE", [])} for row in entries],
-        "skills": [{"name": row["title"], "description": row["summary"], "cues": links.get(row["id"], {}).get("CUE", []), "updated": row["updated_ms"]}
-                   for row in skills],
-        "changes": _changes(store),
+        "entries": active,
+        "retired": retired,
+        "skills": [{"name": row["title"], "description": row["summary"], "cues": links.get(row["id"], {}).get("CUE", []), "updated": row["updated_ms"],
+                    "base": versions.get(row["title"])} for row in skills],
+        "archived_skills": archived,
+        "changes": _changes(store, set(versions), {item["handle"] for item in archived}),
         "copy": {"folder": str(folder) if folder else "", "waiting": copy_due(store), "failures": report["copy_failures"], "blocked": report["copy_blocked"]},
         "reviews": [{"at": row["at"], "ended": row["ended"], "said": row.get("said", ""), "calls": len(row.get("calls", ()))} for row in recent(store.state, 5)],
     }
@@ -92,21 +99,29 @@ def scope_label(row: Mapping[str, Any]) -> str:
     return next((name for name in json.loads(row["aliases"]) if _CJK.search(name)), row["title"])
 
 
-def _changes(store: MemoryStore) -> list[dict[str, Any]]:
-    """The latest changes of entries and skill files, newest first, each with what it replaced."""
+def _changes(store: MemoryStore, live: set[str], archives: set[str]) -> list[dict[str, Any]]:
+    """The latest changes; only the latest eligible operation of a whole skill can be undone."""
     rows = store.db.read(lambda c: c.execute(
-        "SELECT h.*, (SELECT max(later.id) FROM history later WHERE later.target = h.target AND NOT later.undone) AS newest FROM history h "
-        "WHERE (h.target LIKE 'mem:%' OR h.target LIKE 'skill:%/%') ORDER BY h.id DESC LIMIT ?", (CHANGES,)).fetchall())
+        "SELECT * FROM history WHERE target LIKE 'mem:%' OR target LIKE 'skill:%/%' ORDER BY id DESC LIMIT ?", (CHANGES,)).fetchall())
+    latest = set()
     shown = []
     for row in rows:
         entry = row["target"].startswith("mem:")
         before, after = (_said(row[name], entry) for name in ("before", "after"))
         known = after or before or {}
-        shown.append({"id": row["id"], "at": row["at_ms"], "by": row["actor"], "action": row["action"], "undone": bool(row["undone"]) and row["action"] != "rollback",
-                      "target": row["target"] if entry else row["target"].partition("/")[0], "file": "" if entry else row["target"].partition("/")[2],
+        target, _, file = row["target"].partition("/")
+        name = target.removeprefix("skill:")
+        eligible = not row["undone"] and (entry or (not row["archive"] and name in live) or
+                   (name not in live and row["action"] == "delete" and row["archive"] in archives))
+        can_undo = eligible and target not in latest
+        if eligible:
+            latest.add(target)
+        shown.append({"id": row["id"], "token": row["change"], "at": row["at_ms"], "by": row["actor"], "action": row["action"],
+                      "undone": bool(row["undone"]) and row["action"] not in ("rollback", "restore"),
+                      "target": target, "file": file,
                       "title": known.get("title") or row["target"].removeprefix("skill:").partition("/")[0],
                       "before": before.get("summary", "") if entry and before else "", "after": after.get("summary", "") if entry and after else "",
-                      "ended": bool(entry and after and after["valid_until"]), "can_undo": not row["undone"] and row["id"] == row["newest"]})
+                      "ended": bool(entry and after and after["valid_until"]), "can_undo": can_undo})
     return shown
 
 
@@ -120,12 +135,12 @@ def _item(store: MemoryStore, item: str, file: str) -> dict[str, Any]:
         name = item.removeprefix("skill:")
         seen = _library(store).view(name, file)
         shown = seen if "files" in seen else {**seen, "files": _library(store).view(name)["files"]}
-        return {"id": item, "file": shown["file"], "files": shown["files"], "content": shown["content"], "base": text_digest(shown["content"])}
+        return {"id": item, "file": shown["file"], "files": shown["files"], "content": shown["content"], "base": shown["base"]}
     row, changes = store.db.read(lambda c: (
         c.execute("SELECT * FROM nodes WHERE id = ? AND kind IN ('fact', 'rule')", (item,)).fetchone(),
         c.execute("SELECT at_ms, actor, action, before, undone FROM history WHERE target = ? ORDER BY id DESC LIMIT 20", (item,)).fetchall()))
     if row is None:
-        raise ValueError(f"there is no entry {item}")
+        raise MemoryRefused("gone", f"there is no entry {item}")
     project = store.db.read(lambda c: c.execute("SELECT title FROM nodes WHERE id = ?", (row["source_project"],)).fetchone())
     return {"id": item, "body": row["body"], "quote": row["source_quote"], "from": project[0] if project else "", "since": row["valid_from"], "history": [
         {"at": change["at_ms"], "by": change["actor"], "action": change["action"], "undone": bool(change["undone"]),
@@ -145,9 +160,43 @@ def _retire(store: MemoryStore, given: Mapping[str, Any]) -> None:
     store.retire(_text(given, "id"), base=_base(given), source=_USER)
 
 
+def _restore(store: MemoryStore, given: Mapping[str, Any]) -> None:
+    target, value = _action_target(given, ("id", "handle"))
+    if target == "handle":
+        _library(store).restore(store, value, base=_skill_base(given), source=_USER)
+    else:
+        store.restore(value, base=_required_base(given), source=_USER)
+
+
+def _purge(store: MemoryStore, given: Mapping[str, Any]) -> None:
+    target, value = _action_target(given, ("id", "handle", "name"))
+    if target == "id":
+        store.purge(value, base=_required_base(given))
+    else:
+        _library(store).purge(store, value if target == "name" else "", handle=value if target == "handle" else "", base=_skill_base(given))
+
+
+def _action_target(given: Mapping[str, Any], allowed: tuple[str, ...]) -> tuple[str, str]:
+    keys = [key for key in ("id", "name", "handle") if key in given]
+    if len(keys) != 1 or keys[0] not in allowed:
+        raise MemoryRefused("action_target", "select exactly one entry or skill generation")
+    return keys[0], _text(given, keys[0])
+
+
 def _undo(store: MemoryStore, given: Mapping[str, Any]) -> None:
-    target = _text(given, "target")
-    undo(store, _library(store) if target.startswith("skill:") else None, target, _USER)
+    change_id, token = given.get("id"), given.get("token")
+    if type(change_id) is not int or not 0 < change_id < 2**63 or not isinstance(token, str) or not token:
+        raise MemoryRefused("undo_id", "a positive history ID and its change token are required")
+    row = store.db.read(lambda c: c.execute("SELECT target FROM history WHERE id = ? AND change = ?", (change_id, token)).fetchone())
+    if row is None:
+        raise MemoryChanged("history")
+    target = row[0].partition("/")[0]
+    if target.startswith("skill:") and "/" in row[0]:
+        _library(store).rollback(store, target.removeprefix("skill:"), _USER, change_id=change_id)
+    elif target.startswith("mem:"):
+        store.rollback(target, source=_USER, change_id=change_id)
+    else:
+        raise MemoryRefused("undo_id", "the history ID does not identify an entry or skill file")
 
 
 def _names_of_scope(store: MemoryStore, given: Mapping[str, Any]) -> None:
@@ -155,21 +204,19 @@ def _names_of_scope(store: MemoryStore, given: Mapping[str, Any]) -> None:
 
 
 def _skill(store: MemoryStore, given: Mapping[str, Any]) -> None:
-    """Write one file of a skill as a whole, create a skill, or put one away."""
+    """Write one skill file, create a skill, or retire a skill directly from its card."""
+    action = given.get("action", "write")
+    if action not in ("create", "write", "retire"):
+        raise MemoryRefused("skill_action", "action must be create, write, or retire")
     library, name, file = _library(store), _text(given, "name"), str(given.get("file") or "")
-    action = str(given.get("action") or "write")
     if action == "create":
         library.change(store, "create", name, _USER, {"content": _text(given, "content")})
-        return
-    if text_digest(library.view(name, file)["content"]) != given.get("base"):
-        raise MemoryChanged(f"{file or SKILL_FILE} of skill {name}")
-    if action == "delete":
-        library.view(name)
-        library.change(store, "delete", name, _USER, {})
+    elif action == "retire":
+        library.retire(store, name, base=_skill_base(given), source=_USER)
     elif file and file != SKILL_FILE:
-        library.change(store, "write_file", name, _USER, {"file_path": file, "file_content": _text(given, "content")})
+        library.change(store, "write_file", name, _USER, {"file_path": file, "file_content": _text(given, "content"), "base": _skill_base(given)})
     else:
-        library.change(store, "patch", name, _USER, {"content": _text(given, "content")})
+        library.change(store, "patch", name, _USER, {"content": _text(given, "content"), "base": _skill_base(given)})
 
 
 def _settle(store: MemoryStore, given: Mapping[str, Any]) -> None:
@@ -180,7 +227,7 @@ def _settle(store: MemoryStore, given: Mapping[str, Any]) -> None:
 
 
 _CHANGES: dict[str, Callable[[MemoryStore, Mapping[str, Any]], None]] = {
-    "save": _save, "retire": _retire, "undo": _undo, "names": _names_of_scope, "skill": _skill, "settle": _settle}
+    "save": _save, "retire": _retire, "restore": _restore, "purge": _purge, "undo": _undo, "names": _names_of_scope, "skill": _skill, "settle": _settle}
 
 
 def _library(store: MemoryStore) -> SkillLibrary:
@@ -208,4 +255,18 @@ def _base(given: Mapping[str, Any]) -> int | None:
     base = given.get("base")
     if base is not None and type(base) is not int:
         raise ValueError("base must be the time of the value that was edited")
+    return base
+
+
+def _required_base(given: Mapping[str, Any]) -> int:
+    base = given.get("base")
+    if type(base) is not int:
+        raise MemoryRefused("base_required", "the entry version is required")
+    return base
+
+
+def _skill_base(given: Mapping[str, Any]) -> str:
+    base = given.get("base")
+    if not isinstance(base, str) or not base:
+        raise MemoryRefused("base_required", "the skill version is required")
     return base

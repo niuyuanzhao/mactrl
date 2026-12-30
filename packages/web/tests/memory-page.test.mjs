@@ -44,6 +44,7 @@ function sampleOverview(overrides = {}) {
       },
       {
         id: 'mem:2', kind: 'rule', title: '图不加标题', summary: '图里不写标题。', more: true,
+        search_text: '图注重复\n原句关键词',
         pinned: false, state: 'active', updated: now - 30_000,
         requires: ['task_kind:figure'], excepts: ['audience:team'], cues: [],
       },
@@ -53,12 +54,14 @@ function sampleOverview(overrides = {}) {
         requires: ['user:owner', 'project:alpha', 'audience:team'], excepts: [], cues: [],
       },
     ],
+    retired: [],
+    archived_skills: [],
     skills: [
-      { name: 'small-tables', description: 'Use for small measurement tables.', cues: ['task_kind:figure'], updated: now - 10_000 },
+      { name: 'small-tables', description: 'Use for small measurement tables.', base: 'card-hash', cues: ['task_kind:figure'], updated: now - 10_000 },
     ],
     changes: [
       {
-        id: 2, at: now - 5_000, by: 'user', action: 'save', undone: false,
+        id: 2, token: 'edit-id', at: now - 5_000, by: 'user', action: 'save', undone: false,
         target: 'mem:2', file: '', title: '图不加标题',
         before: '旧说法', after: '图里不写标题。', ended: false, can_undo: true,
       },
@@ -171,10 +174,14 @@ test('memory page groups entries by narrowest scope, filters without losing sear
   assert.equal(byClass(h.root, 'ment').length, 1);
   assert.equal(findAll(h.root, (n) => n.tagName === 'INPUT' && n.type === 'search')[0], search);
 
+  search.value = '图注重复 原句关键词 绘图 团队';
+  search.dispatch('input');
+  assert.equal(byClass(h.root, 'ment').length, 1, 'matches body, quote, scope alias and exception');
+
   search.value = '不存在的词';
   search.dispatch('input');
   assert.equal(byClass(h.root, 'ment').length, 0);
-  assert.match(byClass(h.root, 'empty')[0].textContent, /没有符合的条目/);
+  assert.match(byClass(h.root, 'empty')[0].textContent, /没有符合的结果/);
 
   search.value = '';
   search.dispatch('input');
@@ -285,11 +292,7 @@ test('memory page edits scope aliases, manages skills with 409 rebase, undoes ch
       });
       return overview;
     },
-    'POST /api/memory/skill': ({ body }) => {
-      if (body.action === 'delete') {
-        overview = { ...overview, skills: [] };
-        return overview;
-      }
+    'POST /api/memory/skill': () => {
       skillSaves += 1;
       if (skillSaves === 1) {
         skillBase = 'hash-v2';
@@ -331,7 +334,7 @@ test('memory page edits scope aliases, manages skills with 409 rebase, undoes ch
 
   // Skills tab: open, hit 409, async present fetches hash-v2, retry succeeds, then delete.
   button(h.root, '技能 1').click();
-  button(h.root, '打开').click();
+  button(h.root, '编辑').click();
   await flush();
   const form = byClass(h.root, 'mform')[0];
   assert.equal(byClass(h.root, 'mwide').length, 1);
@@ -348,22 +351,83 @@ test('memory page edits scope aliases, manages skills with 409 rebase, undoes ch
   assert.equal(skillPosts[1].body.base, 'hash-v2');
   assert.equal(byClass(h.root, 'mform').length, 0);
 
-  button(h.root, '打开').click();
-  await flush();
-  const form2 = byClass(h.root, 'mform')[0];
-  button(form2, '删除').click();
-  await flush(2);
-  button(byClass(form2, 'svc-ask')[0], '确定').click();
-  await flush();
-  assert.equal(h.calls[h.calls.length - 1].body.action, 'delete');
-  assert.match(byClass(h.root, 'empty')[0].textContent, /还没有技能/);
-
-  // Changes tab: undo posts target.
+  // Changes tab: undo posts the exact history ID.
   button(h.root, '改动').click();
   assert.equal(byClass(h.root, 'mone').length, 1);
   assert.equal(buttons(h.root, '撤回').length, 1);
   button(h.root, '撤回').click();
   await flush();
-  assert.deepEqual(h.calls.find((c) => c.url === '/api/memory/undo').body, { target: 'mem:2' });
+  assert.deepEqual(h.calls.find((c) => c.url === '/api/memory/undo').body, { id: 2, token: 'edit-id' });
   assert.equal(buttons(h.root, '撤回').length, 0);
+});
+
+
+test('status lists restore or permanently delete exact entries and skill generations', async (t) => {
+  const initial = sampleOverview();
+  const [entry, retiring] = initial.entries;
+  const [skill] = initial.skills;
+  const archive = { name: skill.name, handle: 'archive-A', base: 'version-A', updated: skill.updated };
+  const other = { ...archive, handle: 'archive-B', base: 'version-B', description: 'Other generation' };
+  let overview = { ...initial, retired: [{ ...entry, updated: 321 }], entries: initial.entries.slice(1), archived_skills: [other] };
+  const h = harness(t, {
+    'GET /api/memory': () => overview,
+    'POST /api/memory/restore': ({ body }) => {
+      overview = body.handle
+        ? { ...overview, skills: [skill], archived_skills: overview.archived_skills.filter((s) => s.handle !== body.handle) }
+        : { ...overview, entries: [...overview.entries, entry], retired: overview.retired.filter((e) => e.id !== body.id) };
+      return overview;
+    },
+    'POST /api/memory/retire': () => {
+      overview = { ...overview, entries: overview.entries.filter((e) => e.id !== retiring.id), retired: [{ ...retiring, updated: 654 }] };
+      return overview;
+    },
+    'POST /api/memory/purge': ({ body }) => {
+      overview = { ...overview, archived_skills: overview.archived_skills.filter((s) => s.handle !== body.handle), retired: [] };
+      return overview;
+    },
+    'POST /api/memory/skill': () => {
+      overview = { ...overview, skills: [], archived_skills: [archive, other] };
+      return overview;
+    },
+  });
+  const post = (url) => h.calls.filter((call) => call.method === 'POST' && call.url.endsWith(`/${url}`)).at(-1);
+  const confirm = async (root, label, message) => {
+    const before = h.calls.length;
+    button(root, label).click();
+    await flush();
+    assert.equal(h.calls.length, before, 'first click never writes');
+    const ask = byClass(root, 'svc-ask')[0];
+    assert.match(ask.textContent, message);
+    button(ask, '确定').click();
+    await flush();
+  };
+  h.page.open();
+  await flush();
+  button(h.root, '已停用 1').click();
+  assert.equal(button(h.root, '已停用 1').getAttribute('aria-pressed'), 'true');
+  assert.equal(button(h.root, '编辑'), null);
+  assert.equal(byClass(h.root, 'ment').length, 1);
+  button(h.root, '恢复').click();
+  await flush();
+  assert.deepEqual(post('restore').body, { id: entry.id, base: 321 });
+  assert.equal(byClass(h.root, 'ment').length, 0);
+  button(h.root, '使用中 3').click();
+  await confirm(byClass(h.root, 'ment').find((r) => r.textContent.includes(retiring.title)), '停用', /可随时恢复/);
+  button(h.root, '已停用 1').click();
+  await confirm(h.root, '永久删除', /历史记录，无法撤回/);
+  assert.deepEqual(post('purge').body, { id: retiring.id, base: 654 });
+  assert.equal(byClass(h.root, 'ment').length, 0);
+
+  button(h.root, '技能 1').click();
+  assert.ok(button(h.root, '编辑'));
+  await confirm(h.root, '停用', /small-tables/);
+  assert.deepEqual(post('skill').body, { name: skill.name, base: skill.base, action: 'retire' });
+  button(h.root, '已停用 2').click();
+  const cards = byClass(h.root, 'svc-rt');
+  await confirm(cards[1], '永久删除', /small-tables.*无法撤回/);
+  assert.deepEqual(post('purge').body, { handle: 'archive-B', base: 'version-B' });
+  button(h.root, '恢复').click();
+  await flush();
+  assert.deepEqual(post('restore').body, { handle: 'archive-A', base: 'version-A' });
+  assert.equal(byClass(h.root, 'svc-rt').length, 0);
 });

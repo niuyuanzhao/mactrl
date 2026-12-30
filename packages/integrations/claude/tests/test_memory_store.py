@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from mpclaude import memory_store
-from mpclaude.memory_store import OWNER, Anchors, MemoryNotReady, MemoryStore, Source, project_root
+from mpclaude.memory_store import OWNER, Anchors, MemoryChanged, MemoryNotReady, MemoryRefused, MemoryStore, Source, project_root
 from mpclaude.memory_text import clean_names, mentions, needs_no_lookup, private_data, terms
 
 ALPHA, BETA = Anchors("desk", Path("/work/alpha")), Anchors("desk", Path("/work/beta"))
@@ -287,3 +287,40 @@ def test_text_rules():
     assert mentions("lora", "用lora训练") and not mentions("lora", "explora") and not mentions("cli", "client") and mentions("a.b", "x a.b, y")
     assert needs_no_lookup("好的！") and needs_no_lookup(" /model") and not needs_no_lookup("好的，把图重画")
     assert private_data("时间戳 1766650000000，宽 5.5 in，诊断日志在 logs/") is None
+
+
+def test_restore_reindexes_and_rejects_an_old_base_even_in_the_same_millisecond(store, monkeypatch):
+    monkeypatch.setattr(memory_store, "now_ms", lambda: 100)
+    entry = save(store, "Turnwheel", [OWNER], body="caliper")
+    retired = store.retire(entry, base=100)
+    assert retired["id"] == entry and store.explore(ALPHA, "caliper")["results"] == []
+    with pytest.raises(MemoryChanged):
+        store.restore(entry, base=100)
+    store.restore(entry, base=101)
+    assert store.explore(ALPHA, "caliper")["results"][0]["id"] == entry
+    assert titles(store.read_start(ALPHA, "fresh")) == ["Turnwheel"]
+    with pytest.raises(MemoryChanged):
+        store.purge(entry, base=101)
+    with pytest.raises(MemoryRefused, match="version"):
+        store.purge(entry, base=None)
+
+
+def test_purge_removes_all_entry_data_and_undo_cannot_revive_the_edge(store):
+    entry = save(store, "Unwanted", [OWNER], body="remove-this-verbatim", source=Source(quote="old wording"))
+    store.read_start(ALPHA, "sees-unwanted")
+    newer = save(store, "Keep this", [OWNER], supersedes=entry)
+    save(store, "Keep this", [OWNER], entry=newer, summary="Keep the second wording")
+    base = store.db.read(lambda c: c.execute("SELECT updated_ms FROM nodes WHERE id = ?", (entry,)).fetchone()[0])
+    latest = store.last_change()
+    store.purge(entry, base=base)
+    with pytest.raises(MemoryChanged):
+        store.purge(entry, base=base)
+    assert store.last_change() > latest
+    for table, key in (("nodes", "id"), ("terms", "node"), ("session_shown", "node"), ("history", "target"), ("edges", "src"), ("edges", "dst")):
+        assert not store.db.read(lambda c: c.execute(f"SELECT 1 FROM {table} WHERE {key} = ?", (entry,)).fetchone()), (table, key)
+    assert entry not in str(store.db.read(lambda c: [tuple(row) for row in c.execute("SELECT before, after FROM history")]))
+    store.rollback(newer)  # This snapshot originally had a SUPERSEDES edge to the now-missing entry.
+    shown = store.explore(ALPHA, scope=newer)
+    assert "supersedes" not in shown and shown["summary"] == "Keep this it is"
+    store.rollback(newer)
+    assert titles(store.read_start(ALPHA, "fresh")) == []

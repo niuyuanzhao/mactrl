@@ -7,9 +7,13 @@ that call for them. Every write through this module needs a current view of the 
 from __future__ import annotations
 
 import hashlib
+import os
 import re
+import shutil
 import time
+import uuid
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -17,13 +21,14 @@ import yaml
 
 from mpcore.fs import ensure_local, file_lock, stat_passive, write_file_locked
 
-from .memory_store import MemoryRefused, MemoryStore, Source, refuse_private
+from .memory_store import MemoryChanged, MemoryRefused, MemoryStore, Source, refuse_private
 
 SKILL_FILE = "SKILL.md"
 FOLDERS = ("references", "templates", "scripts", "assets")
 ARCHIVE = ".archive"
 ACTIONS = ("create", "patch", "write_file", "remove_file", "delete")
 _NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+_HANDLE = re.compile(r"(?P<name>[a-z0-9][a-z0-9._-]{0,63})-(?P<day>[0-9]{8})-(?P<clock>[0-9]{6})-(?:[0-9]{3}|[a-f0-9]{32})")
 _FRONTMATTER = re.compile(r"\ufeff?---[ \t]*\n(.*?)\n---[ \t]*(?:\n|$)(.*)", re.DOTALL)
 _DESCRIPTION_LIMIT, _TEXT_LIMIT, _FILE_LIMIT = 1024, 100_000, 1024 * 1024
 
@@ -47,15 +52,44 @@ class SkillLibrary:
             state = stat_passive(file).status
             if folder.name.startswith(".") or state == "missing":
                 continue
-            try:
-                found[folder.name] = _parse(file.read_text(encoding="utf-8")) if state == "ok" and _NAME.fullmatch(folder.name) else None
-            except (OSError, ValueError):
-                found[folder.name] = None
+            found[folder.name] = self._metadata(file) if _NAME.fullmatch(folder.name) and not folder.is_symlink() else None
         return found
 
+    @staticmethod
+    def _metadata(file: Path) -> tuple[str, tuple[str, ...]] | None:
+        try:
+            if stat_passive(file).status == "ok" and not file.is_symlink():
+                return _parse(file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return None
+
     def sync(self, store: MemoryStore) -> list[str]:
-        """Bring the store's list of skills up to date. Nothing is retired while the folder itself is away."""
+        """Bring the store's list of skills up to date under the same lock as file mutations."""
+        with file_lock(store.state / ".skills.lock"):
+            return self._sync(store)
+
+    def _sync(self, store: MemoryStore) -> list[str]:
         return store.put_skills(self.index()) if self.root.is_dir() else []
+
+    def cards(self, store: MemoryStore) -> tuple[dict[str, str], list[dict[str, Any]]]:
+        """Active skill versions and all archived handles, independent of the recent changes list."""
+        with file_lock(store.state / ".skills.lock"):
+            self._sync(store)
+            live = {}
+            for row in store.db.read(lambda c: c.execute("SELECT title FROM nodes WHERE kind = 'skill' AND valid_until IS NULL").fetchall()):
+                with suppress(ValueError, FileNotFoundError):
+                    live[row[0]] = _folder_version(self._folder(row[0]))
+            archived = []
+            parent = self.root / ARCHIVE
+            if parent.is_dir() and not parent.is_symlink():
+                for folder in sorted(parent.iterdir(), reverse=True):
+                    with suppress(ValueError, FileNotFoundError):
+                        saved, name = self._archived(folder.name)
+                        known = self._metadata(saved / SKILL_FILE)
+                        archived.append({"handle": saved.name, "name": name, "description": known[0] if known else "",
+                                         "updated": _archive_time(saved.name), "base": _folder_version(saved)})
+            return live, archived
 
     def view(self, name: str, file_path: str = "") -> dict[str, Any]:
         """Read ``SKILL.md`` with the list of other files, or one of those files."""
@@ -65,7 +99,7 @@ class SkillLibrary:
         if text is None:
             raise ValueError(f"skill {name} has no file {file_path or SKILL_FILE}")
         self._seen[target] = text_digest(text)
-        shown: dict[str, Any] = {"name": name, "file": file_path or SKILL_FILE, "folder": str(folder), "content": text}
+        shown: dict[str, Any] = {"name": name, "file": file_path or SKILL_FILE, "folder": str(folder), "content": text, "base": _file_version(folder, target, text)}
         if target.name == SKILL_FILE and target.parent == folder:
             shown["files"] = sorted(path.relative_to(folder).as_posix() for part in FOLDERS for path in (folder / part).rglob("*")
                                     if path.is_file() and not path.name.startswith("."))
@@ -81,14 +115,22 @@ class SkillLibrary:
             if action == "create":
                 if not _NAME.fullmatch(name):
                     raise MemoryRefused("skill_name", "a skill name has lower-case letters, digits, hyphens, dots and underscores, at most 64")
-                if (self.root / name).exists():
+                if os.path.lexists(self.root / name):
                     raise MemoryRefused("skill_exists", f"skill {name} exists; view it and patch it instead", name=name)
                 self._write(store, self.root / name / SKILL_FILE, _needed(fields, "content"), action, source, new=True)
             elif action == "delete":
                 self._delete(store, self._folder(name), source)
             else:
-                self._edit(store, self._folder(name), action, source, fields)
-            self.sync(store)
+                folder = self._folder(name)
+                if "base" in fields:
+                    file = str(fields.get("file_path") or "")
+                    target = self._file(folder, file)
+                    present = self._read(target)
+                    if present is None or _file_version(folder, target, present) != fields["base"]:
+                        raise MemoryChanged(f"{file or SKILL_FILE} of skill {name}")
+                    self._seen[target] = text_digest(present)
+                self._edit(store, folder, action, source, fields)
+            self._sync(store)
         return {"name": name, "action": action, "file": str(fields.get("file_path") or SKILL_FILE)}
 
     def _edit(self, store: MemoryStore, folder: Path, action: str, source: Source, fields: Mapping[str, Any]) -> None:
@@ -134,54 +176,113 @@ class SkillLibrary:
         self._seen[target] = text_digest(text)
         store.log_file(action, _target(self.root, target), present, text, source)
 
+    def retire(self, store: MemoryStore, name: str, *, base: str, source: Source) -> str:
+        """Archive an active skill from its card version; return its exact archive handle."""
+        with file_lock(store.state / ".skills.lock"):
+            folder = self._checked_folder(name, "", base)
+            return self._retire(store, folder, source)
+
+    def restore(self, store: MemoryStore, handle: str, *, base: str, source: Source) -> str:
+        """Restore exactly one archived skill; never overwrite an active skill with the same name."""
+        with file_lock(store.state / ".skills.lock"):
+            saved = self._checked_folder("", handle, base)
+            return self._restore(store, saved, source)
+
+    def purge(self, store: MemoryStore, name: str, *, handle: str = "", base: str) -> None:
+        """Remove one exact active or archived generation and its file journal."""
+        with file_lock(store.state / ".skills.lock"):
+            folder = self._checked_folder(name, handle, base)
+            original = _HANDLE.fullmatch(handle)["name"] if handle else name
+            store.purge_skill(original, handle=handle, remove=lambda: shutil.rmtree(folder))
+
+    def _checked_folder(self, name: str, handle: str, base: str) -> Path:
+        try:
+            folder = self._archived(handle)[0] if handle else self._folder(name)
+            if _folder_version(folder) == base:
+                return folder
+        except (ValueError, FileNotFoundError):
+            pass  # The target was moved, removed, or changed after the card was opened.
+        raise MemoryChanged(handle or name)
+
     def _delete(self, store: MemoryStore, folder: Path, source: Source) -> None:
         self._require_view(folder, folder / SKILL_FILE, self._read(folder / SKILL_FILE) or "")
-        store.log_file("delete", f"skill:{folder.name}/", self._put_away(folder), None, source)
+        self._retire(store, folder, source)
 
-    def _put_away(self, folder: Path) -> str:
-        kept = self.root / ARCHIVE / f"{folder.name}-{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns() % 1000:03d}"
-        kept.parent.mkdir(parents=True, exist_ok=True)
-        folder.rename(kept)
-        return kept.name
+    def _retire(self, store: MemoryStore, folder: Path, source: Source, *, undo_create: str = "") -> str:
+        parent = self.root / ARCHIVE
+        parent.mkdir(exist_ok=True)
+        if parent.is_symlink():
+            raise MemoryRefused("skill_gone", "the archive is not a skill folder")
+        saved = parent / f"{folder.name}-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex}"
+        folder.rename(saved)
+        try:
+            store.move_skill_history(folder.name, saved.name, archived=True, source=source, undo_create=undo_create)
+        except Exception:
+            saved.rename(folder)
+            raise
+        return saved.name
 
-    def rollback(self, store: MemoryStore, name: str, source: Source) -> dict[str, Any]:
-        """Undo the latest change of a skill's files; calling it again steps further back."""
+    def _restore(self, store: MemoryStore, saved: Path, source: Source) -> str:
+        name = _HANDLE.fullmatch(saved.name)["name"]
+        folder = self.root / name
+        if os.path.lexists(folder):
+            raise MemoryRefused("skill_restore_conflict", f"an active skill named {name} already exists", name=name)
+        saved.rename(folder)
+        try:
+            store.move_skill_history(name, saved.name, archived=False, source=source)
+        except Exception:
+            folder.rename(saved)
+            raise
+        self._sync(store)
+        return name
+
+    def rollback(self, store: MemoryStore, name: str, source: Source, *, change_id: int | None = None) -> dict[str, Any]:
+        """Undo the latest skill change, refusing a supplied change ID that is no longer current."""
         if not _NAME.fullmatch(name):
             raise ValueError(f"{name!r} is not a skill name")
         folder = self.root / name
         with file_lock(store.state / ".skills.lock"):
-            row = store.last_file_change(f"skill:{name}/")
+            row = store.last_file_change(f"skill:{name}/", active=os.path.lexists(folder))
+            if change_id is not None and (row is None or row["id"] != change_id):
+                raise MemoryChanged(name)
             if row is None:
                 raise MemoryRefused("undo_none", f"there is no change of skill {name} left to undo")
             file_path = row["target"].removeprefix(f"skill:{name}/")
             if row["action"] == "delete":
-                if folder.exists():
-                    raise ValueError(f"skill {name} exists again; the deleted one is kept in {self.root / ARCHIVE / row['before']}")
-                (self.root / ARCHIVE / row["before"]).rename(folder)
+                self._restore(store, self._archived(row["archive"])[0], source)
             else:
-                target = self._file(folder, "" if file_path == SKILL_FILE else file_path)
+                target = self._file(self._folder(name), file_path)
                 if self._read(target) != row["after"]:
                     raise MemoryRefused("undo_outside", f"{file_path} was edited outside memory since; change it with skill_manage instead", file=file_path)
-                if row["before"] is not None:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    write_file_locked(target, row["before"].encode(), already_locked=True)
-                elif target == folder / SKILL_FILE:
-                    self._put_away(folder)
+                if row["before"] is None and target == folder / SKILL_FILE:
+                    self._retire(store, folder, source, undo_create=row["change"])
                 else:
-                    target.unlink()
+                    if row["before"] is not None:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        write_file_locked(target, row["before"].encode(), already_locked=True)
+                    else:
+                        target.unlink()
+                    store.mark_undone(row["change"])
+                    store.log_file("rollback", row["target"], row["after"], row["before"], source, undone=True)
+                    self._sync(store)
                 self._seen.pop(target, None)
-            store.mark_undone(row["change"])
-            store.log_file("rollback", row["target"], row["after"], row["before"], source, undone=True)
-            self.sync(store)
         return {"name": name, "undone": row["action"], "file": file_path or SKILL_FILE}
 
     # -- files -----------------------------------------------------------------------------------------------
 
     def _folder(self, name: str) -> Path:
         folder = self.root / name
-        if not _NAME.fullmatch(name) or not (folder / SKILL_FILE).is_file():
-            raise ValueError(f"there is no skill {name!r}; skills_list shows them")
+        if not _NAME.fullmatch(name) or not _is_skill(folder):
+            raise MemoryRefused("skill_gone", f"there is no skill {name!r}; skills_list shows them")
         return folder
+
+    def _archived(self, handle: str) -> tuple[Path, str]:
+        match = _HANDLE.fullmatch(handle)
+        parent = self.root / ARCHIVE
+        folder = parent / handle
+        if not match or parent.is_symlink() or not _is_skill(folder):
+            raise MemoryRefused("skill_gone", "there is no archived skill with that handle")
+        return folder, match["name"]
 
     def _file(self, folder: Path, file_path: str) -> Path:
         """A file inside the skill. Anything that would lead out of the skill, also through a link, is refused."""
@@ -210,6 +311,37 @@ class SkillLibrary:
         if self._seen.get(target) != text_digest(present):
             shown = "" if target.parent == folder else f", file_path={target.relative_to(folder).as_posix()!r}"
             raise ValueError(f"read it first: call skill_view(name={folder.name!r}{shown}) and base the change on what it returns")
+
+
+def _is_skill(folder: Path) -> bool:
+    return not folder.is_symlink() and not (folder / SKILL_FILE).is_symlink() and (folder / SKILL_FILE).is_file()
+
+
+def _identity(path: Path) -> tuple[int, int, int, int, int]:
+    st = path.lstat()
+    return st.st_dev, st.st_ino, st.st_mode, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _file_version(folder: Path, file: Path, text: str) -> str:
+    return text_digest(f"{_identity(folder)}:{_identity(file)}:{text}")
+
+
+def _folder_version(folder: Path) -> str:
+    # Metadata only: don't hydrate archived files in iCloud to render their cards.
+    def fail(exc: OSError) -> None:
+        raise exc
+
+    entries = [(folder.name, _identity(folder))]
+    for root, dirs, files in folder.walk(on_error=fail):
+        for name in dirs + files:
+            path = root / name
+            entries.append((path.relative_to(folder).as_posix(), _identity(path)))
+    return text_digest(repr(sorted(entries)))
+
+
+def _archive_time(handle: str) -> int:
+    parts = _HANDLE.fullmatch(handle)
+    return int(time.mktime(time.strptime(parts["day"] + parts["clock"], "%Y%m%d%H%M%S")) * 1000)
 
 
 def _parse(text: str) -> tuple[str, tuple[str, ...]]:

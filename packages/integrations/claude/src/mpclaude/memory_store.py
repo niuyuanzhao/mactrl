@@ -29,7 +29,7 @@ import socket
 import sqlite3
 import time
 import uuid
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -81,7 +81,27 @@ CREATE INDEX history_change ON history (change);
 CREATE TABLE session_scopes (session TEXT NOT NULL, scope TEXT NOT NULL, at_ms INTEGER NOT NULL, PRIMARY KEY (session, scope)) WITHOUT ROWID;
 CREATE TABLE session_shown (session TEXT NOT NULL, node TEXT NOT NULL, at_ms INTEGER NOT NULL, PRIMARY KEY (session, node)) WITHOUT ROWID;
 """
-_MIGRATIONS = (Migration(1, "memory graph", _SCHEMA),)
+_MIGRATIONS = (
+    Migration(1, "memory graph", _SCHEMA),
+    Migration(2, "memory revisions and archived skill history", """
+        INSERT INTO meta SELECT 'revision', max(coalesce(max(id), 0),
+            coalesce((SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'copied_change'), 0)) FROM history;
+        ALTER TABLE history ADD COLUMN archive TEXT NOT NULL DEFAULT '';
+        -- The retired generation owns file history up to and including its archive operation.
+        WITH retired AS MATERIALIZED (
+          SELECT id, target, before AS handle FROM history
+          WHERE action = 'delete' AND NOT undone AND target LIKE 'skill:%/' AND before IS NOT NULL
+        ), archived AS MATERIALIZED (
+          SELECT h.id, (SELECT r.handle FROM retired r
+            WHERE r.id >= h.id AND r.target = substr(h.target, 1, instr(h.target, '/'))
+            ORDER BY r.id LIMIT 1) AS handle
+          FROM history h WHERE h.target LIKE 'skill:%/%'
+        )
+        UPDATE history AS h SET archive = a.handle FROM archived a WHERE a.id = h.id AND a.handle IS NOT NULL;
+        -- Skill graph images are derived, not the journal of skill files. Old images have no generation.
+        DELETE FROM history WHERE target LIKE 'skill:%' AND instr(target, '/') = 0;
+        """),
+)
 
 # Names for common kinds of work, so that entries about the same work meet under one scope from the first day.
 _STARTING_TOPICS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
@@ -242,17 +262,29 @@ class Change:
             after = _image(self.conn, node)
             if after == before:
                 continue
+            previous = json.loads(before) if before is not None else None
+            if previous and previous["kind"] in KINDS:
+                version = max(now_ms(), previous["updated_ms"] + 1)
+                self.conn.execute("UPDATE nodes SET updated_ms = ? WHERE id = ?", (version, node))
+                after = _image(self.conn, node)
             _index(self.conn, node)
-            _log(self.conn, self.id, self.action, node, before, after, self.source, undone=undone)
+            if node.startswith("skill:"):
+                _next_revision(self.conn)  # The files, not their derived index, own the reversible journal.
+            else:
+                _log(self.conn, self.id, self.action, node, before, after, self.source, undone=undone)
             changed.append(node)
         return changed
 
 
+def _next_revision(conn: sqlite3.Connection) -> int:
+    return conn.execute("UPDATE meta SET value = value + 1 WHERE key = 'revision' RETURNING value").fetchone()[0]
+
+
 def _log(conn: sqlite3.Connection, change: str, action: str, target: str, before: str | None, after: str | None,
          source: Source, *, undone: bool = False) -> None:
-    conn.execute("INSERT INTO history (change, at_ms, actor, session, action, target, before, after, undone) "
-                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                 (change, now_ms(), source.actor, source.session, action, target, before, after, int(undone)))
+    conn.execute("INSERT INTO history (id, change, at_ms, actor, session, action, target, before, after, undone) "
+                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 (_next_revision(conn), change, now_ms(), source.actor, source.session, action, target, before, after, int(undone)))
 
 
 _IMAGE_COLUMNS = ("id", "kind", "scope_type", "title", "summary", "body", "aliases", "source_session", "source_project",
@@ -293,7 +325,7 @@ def _index(conn: sqlite3.Connection, node: str) -> None:
 
 
 class MemoryStore:
-    """The graph. Every public method that writes is one transaction and can be undone with ``rollback``."""
+    """The graph. Each memory change is transactional; permanent deletion leaves no undo record."""
 
     def __init__(self, state: Path, *, create: bool = False) -> None:
         self.state = state
@@ -302,6 +334,7 @@ class MemoryStore:
             raise MemoryNotReady("personal memory is not set up on this machine")
         state.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db = SqliteStore(self.path, _MIGRATIONS)
+        self.db.read(lambda c: c.execute("PRAGMA secure_delete = ON"))
         if self.meta("store_id") is None:
             self.db.transaction(self._begin)
 
@@ -435,6 +468,29 @@ class MemoryStore:
 
         return self.db.transaction(write)
 
+    def restore(self, entry: str, *, base: int, source: Source = Source()) -> dict[str, Any]:
+        """Restore an exact retired (or auto-archived) entry at the supplied version, with history and indexing."""
+        def write(conn: sqlite3.Connection) -> dict[str, Any]:
+            stored = _checked_entry(conn, entry, base)
+            if stored["valid_until"] is None and stored["state"] != "archived":
+                raise MemoryChanged(entry)
+            change = Change(conn, "restore", source)
+            change.touch(entry)
+            conn.execute("UPDATE nodes SET valid_until = NULL, state = 'active', used_ms = ? WHERE id = ?", (now_ms(), entry))
+            change.finish()
+            return {"id": entry, "title": stored["title"]}
+
+        return self.db.transaction(write)
+
+    def purge(self, entry: str, *, base: int) -> None:
+        """Permanently remove an exact entry at the supplied version, including its history and graph references."""
+        def write(conn: sqlite3.Connection) -> None:
+            _checked_entry(conn, entry, base)
+            _purge_node(conn, entry)
+            _next_revision(conn)
+
+        self.db.transaction(write)
+
     def rename_scope(self, scope: str, names: Sequence[str], *, base: int | None = None, source: Source = Source()) -> list[str]:
         """Give a scope exactly these names, by which messages are recognized; return those that can be used."""
         refuse_private("\n".join(names))
@@ -453,14 +509,17 @@ class MemoryStore:
 
         return self.db.transaction(write)
 
-    def rollback(self, entry: str, *, source: Source = Source()) -> dict[str, Any]:
+    def rollback(self, entry: str, *, source: Source = Source(), change_id: int | None = None) -> dict[str, Any]:
         """Undo the latest change of an entry, with everything that changed together with it.
 
-        Calling it again steps further back. Refused while another entry of that change has been changed since.
+        With an explicit change ID, an outdated request cannot undo a different change. Refused while another entry
+        of the group has changed since.
         """
         def write(conn: sqlite3.Connection) -> dict[str, Any]:
-            last = conn.execute("SELECT change, action, before FROM history WHERE target = ? AND NOT undone ORDER BY id DESC LIMIT 1",
+            last = conn.execute("SELECT id, change, action, before FROM history WHERE target = ? AND NOT undone ORDER BY id DESC LIMIT 1",
                                 (entry,)).fetchone()
+            if change_id is not None and (last is None or last["id"] != change_id):
+                raise MemoryChanged(entry)
             if last is None:
                 raise MemoryRefused("undo_none", f"there is no change of {entry} left to undo")
             rows = conn.execute("SELECT * FROM history WHERE change = ? ORDER BY id DESC", (last["change"],)).fetchall()
@@ -516,17 +575,53 @@ class MemoryStore:
         """Keep the old and new text of a skill file."""
         self.db.transaction(lambda c: _log(c, uuid.uuid4().hex[:12], action, target, before, after, source, undone=undone))
 
-    def last_file_change(self, prefix: str) -> sqlite3.Row | None:
-        """The latest change below ``prefix`` that was not undone."""
+    def last_file_change(self, prefix: str, *, active: bool) -> sqlite3.Row | None:
+        """The latest undoable operation of the active skill, or latest retirement if no active skill exists."""
         return self.db.read(lambda c: c.execute(
-            "SELECT * FROM history WHERE substr(target, 1, ?) = ? AND NOT undone ORDER BY id DESC LIMIT 1", (len(prefix), prefix)).fetchone())
+            "SELECT * FROM history WHERE substr(target, 1, ?) = ? AND NOT undone "
+            "AND CASE WHEN ? THEN archive = '' ELSE archive != '' AND action = 'delete' END ORDER BY id DESC LIMIT 1",
+            (len(prefix), prefix, active)).fetchone())
+
+    def move_skill_history(self, name: str, handle: str, *, archived: bool, source: Source, undo_create: str = "") -> None:
+        """Partition a skill's file journal by exact archive handle, or return that journal to the active generation."""
+        prefix = f"skill:{name}/"
+
+        def write(conn: sqlite3.Connection) -> None:
+            if archived:
+                if undo_create:
+                    conn.execute("UPDATE history SET undone = 1 WHERE change = ?", (undo_create,))
+                    _log(conn, uuid.uuid4().hex[:12], "rollback", prefix, None, None, source, undone=True)
+                else:
+                    _log(conn, uuid.uuid4().hex[:12], "delete", prefix, handle, None, source)
+            else:
+                conn.execute("UPDATE history SET undone = 1 WHERE target = ? AND archive = ? AND action = 'delete'", (prefix, handle))
+                _log(conn, uuid.uuid4().hex[:12], "restore", prefix, None, None, source, undone=True)
+            conn.execute("UPDATE history SET archive = ? WHERE substr(target, 1, ?) = ? AND archive = ?",
+                         (handle if archived else "", len(prefix), prefix, "" if archived else handle))
+            if archived:
+                _purge_node(conn, f"skill:{name}")
+
+        self.db.transaction(write)
+
+    def purge_skill(self, name: str, *, handle: str = "", remove: Callable[[], None]) -> None:
+        """Remove only the supplied skill generation, committing its journal cleanup after file removal succeeds."""
+        prefix = f"skill:{name}/"
+
+        def write(conn: sqlite3.Connection) -> None:
+            conn.execute("DELETE FROM history WHERE substr(target, 1, ?) = ? AND archive = ?", (len(prefix), prefix, handle))
+            if not handle or conn.execute("SELECT 1 FROM nodes WHERE id = ? AND valid_until IS NULL", (f"skill:{name}",)).fetchone() is None:
+                _purge_node(conn, f"skill:{name}")
+            _next_revision(conn)
+            remove()
+
+        self.db.transaction(write)
 
     def mark_undone(self, change: str) -> None:
         self.db.transaction(lambda c: c.execute("UPDATE history SET undone = 1 WHERE change = ?", (change,)))
 
     def last_change(self) -> int:
-        """Number of the newest change; it grows with every one."""
-        return self.db.read(lambda c: c.execute("SELECT ifnull(max(id), 0) FROM history").fetchone()[0])
+        """Monotonic store revision, including permanent deletions that leave no history row."""
+        return int(self.meta("revision") or 0)
 
     def changes_since(self, change: int, *, actor: str, session: str) -> list[str]:
         """What one author changed after ``change``, one short line for each entry or skill."""
@@ -657,6 +752,41 @@ class MemoryStore:
             return {"kinds": kinds, "states": states, "changes": conn.execute("SELECT count(*) FROM history").fetchone()[0]}
 
         return self.db.read(read)
+
+
+def _checked_entry(conn: sqlite3.Connection, entry: str, base: int) -> sqlite3.Row:
+    if type(base) is not int:
+        raise MemoryRefused("base_required", "the entry version is required")
+    row = conn.execute("SELECT * FROM nodes WHERE id = ? AND kind IN ('fact', 'rule')", (entry,)).fetchone()
+    if row is None:
+        raise MemoryChanged(entry)
+    _require_base(row, base)
+    return row
+
+
+def _purge_node(conn: sqlite3.Connection, node: str) -> None:
+    conn.execute("DELETE FROM edges WHERE src = ? OR dst = ?", (node, node))
+    conn.execute("DELETE FROM terms WHERE node = ?", (node,))
+    conn.execute("DELETE FROM session_shown WHERE node = ?", (node,))
+    conn.execute("DELETE FROM nodes WHERE id = ?", (node,))
+    conn.execute("DELETE FROM history WHERE target = ?", (node,))
+    # Graph images keep outgoing edges. Strip the forgotten destination even in already-undone images.
+    for row in conn.execute("SELECT id, target, before, after FROM history WHERE target NOT LIKE 'skill:%/%' "
+                            "AND (instr(before, ?) OR instr(after, ?))", (json.dumps(node), json.dumps(node))).fetchall():
+        if row["target"].partition(":")[0] not in ("mem", "skill", *SCOPE_TYPES):
+            continue
+        kept = {}
+        for column in ("before", "after"):
+            if row[column] is None:
+                continue
+            image = json.loads(row[column])
+            edges = [edge for edge in image["edges"] if edge[1] != node]
+            if edges != image["edges"]:
+                image["edges"] = edges
+                kept[column] = json.dumps(image, ensure_ascii=False, sort_keys=True)
+        if kept:
+            conn.execute("UPDATE history SET before = ?, after = ? WHERE id = ?",
+                         (kept.get("before", row["before"]), kept.get("after", row["after"]), row["id"]))
 
 
 def _require_base(row: Mapping[str, Any] | None, base: int | None) -> None:

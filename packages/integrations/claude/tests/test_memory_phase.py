@@ -11,7 +11,7 @@ import pytest
 
 from test_claude_mcp_cli import FAKE_CLAUDE
 
-from mpclaude import claude_profile, claude_setup, phases
+from mpclaude import claude_profile, claude_setup, memory_review, phases
 from mpclaude.memory_store import DB_NAME, MACHINE_FILE, STATE_ENV, Anchors, MemoryStore
 
 HOOKS = {"SessionStart", "UserPromptSubmit", "Stop"}
@@ -72,6 +72,25 @@ def test_setup_installs_once_and_a_dry_run_touches_nothing(machine):
     assert not (machine.cloud / DB_NAME).exists()  # nothing was remembered, so there is nothing to copy
 
 
+def test_auto_review_setting_applies_locally_without_removing_memory(machine, monkeypatch):
+    machine.configure("memory_dir: ../memory\nmemory_auto_review: false\n")
+    assert "would pause automatic memory reviews" in machine.run(dry_run=True)["actions"]
+    assert not machine.state.exists()
+    assert "automatic memory reviews: paused" in machine.run()["actions"]
+    assert not memory_review.auto_review_enabled(machine.state)
+    assert machine.hooks() == HOOKS and "memory" in machine.servers()
+    remember(machine)
+    assert machine.run()["actions"] == [] and not memory_review.auto_review_enabled(machine.state)
+
+    monkeypatch.setenv(STATE_ENV, str(machine.root / "another-state"))
+    machine.configure()
+    assert "restored" in machine.run()["actions"][0]
+    assert memory_review.auto_review_enabled(machine.root / "another-state")
+    monkeypatch.setenv(STATE_ENV, str(machine.state))
+    assert "automatic memory reviews: enabled" in machine.run()["actions"]
+    assert memory_review.auto_review_enabled(machine.state)
+
+
 def test_setup_restores_on_a_new_machine(machine, monkeypatch):
     machine.run(), remember(machine)
     assert machine.run()["status"] == "ok" and (machine.cloud / DB_NAME).is_file()
@@ -116,8 +135,11 @@ def test_somebody_elses_server_of_that_name_is_left_alone(machine):
 def test_memory_is_part_of_the_defaults_only_when_configured(tmp_path):
     plain, configured = claude_profile.SetupContext(bin_dir=tmp_path), claude_profile.SetupContext(bin_dir=tmp_path, memory_dir=tmp_path / "m")
     assert "memory" not in claude_profile.owner_names(plain) and "memory" in claude_profile.owner_names(configured)
-    for group in claude_profile.memory_declaration(configured).hooks.values():
+    declaration = claude_profile.memory_declaration(configured)
+    for group in declaration.hooks.values():
         assert group["matcher"] == ""  # a null here makes Claude Code reject the whole settings file
+    assert f"{memory_review.MESSAGES} 条用户消息" in declaration.labels["Stop"]
+    assert f"{memory_review.STEPS} 个模型步骤" in declaration.labels["Stop"]
 
 
 def test_removing_all_settings_covers_memory_even_when_unconfigured(monkeypatch, tmp_path):

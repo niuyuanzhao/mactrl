@@ -21,6 +21,7 @@ from mpcore.paths import state_dir as _core_state_dir
 from .claude_profile import DEFAULT_GATEWAY_URL, DEFAULT_WORKSPACE_URL
 
 SETTINGS_ENV = "MPCLAUDE_SETTINGS"
+DEFAULT_MEMORY_AUTO_REVIEW = True
 _PATH_FIELDS = (
     "global_claude_md",
     "claude_select_tools_source",
@@ -56,6 +57,7 @@ class ClaudeIntegrationSettings(BaseModel):
     knowledge_vault: Path | None = None
     workspace_bundle_settings: Path | None = None
     memory_dir: Path | None = None
+    memory_auto_review: bool = Field(default=DEFAULT_MEMORY_AUTO_REVIEW, strict=True)
     egress_ca_cert: Path | None = None
     settings_env: dict[str, str] = Field(default_factory=dict)
 

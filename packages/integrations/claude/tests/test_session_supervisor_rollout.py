@@ -553,6 +553,7 @@ def test_pin_release_copies_once_and_refuses_changed_bytes(tmp_path: Path) -> No
 
     first = pin_release(source, tmp_path / "root", version_of=version_of)
     assert first.binary.read_bytes() == b"release one" and first.binary.stat().st_mode & 0o777 == 0o700
+    assert first.binary.stat().st_ino != source.stat().st_ino
     assert first.binary.parent.name == "2.1.9-" + first.digest[:16]
     again = pin_release(source, tmp_path / "root", version_of=version_of)
     assert again == first and len(asked) == 4
@@ -564,6 +565,25 @@ def test_pin_release_copies_once_and_refuses_changed_bytes(tmp_path: Path) -> No
         pin_release(source, tmp_path / "other", version_of=lambda p: "2.1.9" if Path(p) == source else "2.1.8")
     with pytest.raises(ReleaseError, match="version_unrecognized"):
         pin_release(source, tmp_path / "third", version_of=lambda p: "../escape")
+
+
+def test_pin_release_survives_source_unlink_and_falls_back_when_clone_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mpclaude import supervisor as sup
+
+    source = tmp_path / "installed" / "claude"
+    source.parent.mkdir()
+    source.write_bytes(b"release cow payload")
+    cloned = pin_release(source, tmp_path / "cow", version_of=lambda _: "2.1.10")
+    assert cloned.binary.stat().st_ino != source.stat().st_ino
+
+    monkeypatch.setattr(sup, "_try_clone_fd", lambda _fd, _staged: False)
+    copied = pin_release(source, tmp_path / "fallback", version_of=lambda _: "2.1.10")
+    source.unlink()
+    assert cloned.binary.read_bytes() == b"release cow payload"
+    assert copied.binary.read_bytes() == b"release cow payload"
+    assert copied.binary.stat().st_mode & 0o777 == 0o700
 
 
 def test_pin_binary_end_to_end_with_an_executable_release(tmp_path: Path) -> None:

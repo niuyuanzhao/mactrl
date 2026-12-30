@@ -33,6 +33,7 @@ requires:
 vars:
   codeserver_settings: "{profile_dir}/../host/codeserver/codeserver.yaml"
   workspace_bundles: "{profile_dir}/../host/workspace-bundles.yaml"
+  workspace_web_apps: "{profile_dir}/../host/web-apps.yaml"
   workspace_ui_prefs: "{profile_dir}/../host/workspace-ui.yaml"
   workspace_host: "127.0.0.1"
   workspace_port: "8850"
@@ -59,6 +60,7 @@ services:
       - "--systerm-key-file={state_dir}/workspace/systerm-panel.key"
       - "--bundle-settings={vars.workspace_bundles}"
       - "--ui-prefs-file={vars.workspace_ui_prefs}"
+      - "--web-apps-file={vars.workspace_web_apps}"
       - "--enable=documents"
       - "--enable=transcripts"
       - "--enable=compute"

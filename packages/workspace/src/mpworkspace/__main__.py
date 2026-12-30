@@ -277,6 +277,14 @@ def _close_quietly(items: Sequence[Any]) -> None:
             continue
 
 
+async def _close_server_app(app: web.Application) -> None:
+    """Release the workspace app and its one client shared with the serve entrance."""
+    try:
+        await app.settings["workspace_app_proxy_client"].aclose()
+    finally:
+        close_workspace_app(app)
+
+
 async def run_server(
     config: WorkspaceConfig,
     *,
@@ -323,7 +331,9 @@ async def run_server(
         bundles = load_optional_bundles(enable_bundles, config)
         terminal = _build_terminal_service(config, use_pty=use_pty, use_tmux=use_tmux, server_url=loopback_url)
         code_owner = CodeOwnerService.for_config(config)
-        app = create_workspace_app(config, terminal_service=terminal, code_owner=code_owner, bundles=bundles)
+        app = create_workspace_app(config, terminal_service=terminal, code_owner=code_owner, bundles=bundles,
+                                   serve_offset=serve_offset or DEFAULT_SERVE_OFFSET)
+        app.settings["workspace_proxy_upstreams"] = subport_upstreams
         main_apps.append(app)
         wire_terminal_presence({getattr(b, "name", ""): b for b in bundles}, app.settings["workspace_sockets"])
         announcements.append(("listening", bound_host, bound_port))
@@ -358,6 +368,7 @@ async def run_server(
                 auth=app.settings["workspace_auth"],
                 main_origin=proxy_origin,
                 upstreams=subport_upstreams,
+                extra_specs=app.settings["workspace_web_apps"].to_subport_specs(bound_port),
             )
             proxy_apps.extend(started.apps)
             extra_servers.extend(started.servers)
@@ -387,57 +398,61 @@ async def run_server(
                     initial_delay_s=5.0,
                     timeout_s=15.0,
                 ))
+        server = HTTPServer(app, max_body_size=_UPLOAD_MAX_BODY, max_buffer_size=_MAX_BUFFER)
+        server.add_sockets(sockets)
     except BaseException:
-        for pserver, _, psocks in reversed(extra_servers):
-            pserver.stop()
-            _close_quietly(psocks)
-        for papp in reversed(proxy_apps):
-            await close_subport_proxy_app(papp)
-        if app is not None:
-            close_workspace_app(app)
-        else:
-            if terminal is not None:
-                terminal.close()
-            for bundle in reversed(bundles):
-                bundle.close()
-        _close_quietly(sockets)
+        try:
+            for pserver, _, psocks in reversed(extra_servers):
+                pserver.stop()
+                _close_quietly(psocks)
+            for papp in reversed(proxy_apps):
+                await close_subport_proxy_app(papp)
+        finally:
+            _close_quietly(sockets)
+            if app is not None:
+                await _close_server_app(app)
+            else:
+                if terminal is not None:
+                    terminal.close()
+                for bundle in reversed(bundles):
+                    bundle.close()
         raise
 
-    server = HTTPServer(app, max_body_size=_UPLOAD_MAX_BODY, max_buffer_size=_MAX_BUFFER)
-    server.add_sockets(sockets)
     shutdown_event = stop_event if stop_event is not None else asyncio.Event()
     loop = asyncio.get_running_loop()
     installed_signals: list[signal.Signals] = []
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        try:
-            loop.add_signal_handler(sig, shutdown_event.set)
-            installed_signals.append(sig)
-        except (NotImplementedError, RuntimeError, ValueError):
-            continue
-    if loops is not None:
-        loops.start()
     try:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, shutdown_event.set)
+                installed_signals.append(sig)
+            except (NotImplementedError, RuntimeError, ValueError):
+                continue
+        if loops is not None:
+            loops.start()
         if callable(on_listening):
             for label, address, value in announcements:
                 on_listening(label, address, value)
         await shutdown_event.wait()
         return bound_port
     finally:
-        for sig in installed_signals:
-            loop.remove_signal_handler(sig)
-        if loops is not None:
-            await loops.stop()
-        close_terminal_sockets_for_restart(app.settings["workspace_sockets"])
-        for pserver, _, _ in reversed(extra_servers):
-            pserver.stop()
-            await asyncio.wait_for(pserver.close_all_connections(), timeout=5.0)
-        for papp in reversed(proxy_apps):
-            await close_subport_proxy_app(papp)
-        server.stop()
         try:
-            await asyncio.wait_for(server.close_all_connections(), timeout=5.0)
+            for sig in installed_signals:
+                loop.remove_signal_handler(sig)
+            if loops is not None:
+                await loops.stop()
+            close_terminal_sockets_for_restart(app.settings["workspace_sockets"])
+            for pserver, _, _ in reversed(extra_servers):
+                pserver.stop()
+                await asyncio.wait_for(pserver.close_all_connections(), timeout=5.0)
+            for papp in reversed(proxy_apps):
+                await close_subport_proxy_app(papp)
         finally:
-            close_workspace_app(app)
+            server.stop()
+            try:
+                await asyncio.wait_for(server.close_all_connections(), timeout=5.0)
+            finally:
+                await _close_server_app(app)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -458,6 +473,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--enable", action="append", default=[], help="Enable optional bundle by name (repeatable).")
     parser.add_argument("--bundle-settings", type=Path, default=None,
                         help="Per-bundle settings file (YAML, TOML or JSON) keyed by bundle name.")
+    parser.add_argument("--web-apps-file", type=Path, default=None,
+                        help="WebApp declarations (default: web-apps.yaml next to --bundle-settings).")
     parser.add_argument(
         "--ui-prefs-file",
         type=Path,
@@ -561,6 +578,8 @@ def build_config(args: argparse.Namespace) -> WorkspaceConfig:
         claude_select=claude_select,
         systerm_key_path=key_file,
         ui_prefs_file=ui_prefs_file,
+        web_apps_file=getattr(args, "web_apps_file", None),
+        bundle_settings_file=args.bundle_settings,
         bundle_settings=(
             load_bundle_settings(args.bundle_settings, state_dir=state_dir)
             if args.bundle_settings is not None

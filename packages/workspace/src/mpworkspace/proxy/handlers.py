@@ -1,4 +1,4 @@
-"""Tornado handlers for sub-port proxies: HTTP/SSE relay, WebSocket relay, code-owner control."""
+"""Shared HTTP/SSE and WebSocket relays for Workspace app mounts and sub-ports."""
 
 from __future__ import annotations
 
@@ -9,15 +9,17 @@ import json
 import logging
 import sys
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlencode, urlsplit, urlunsplit
 
 import httpx
 from tornado import iostream, routing, web, websocket
 import websockets
 
 from mpcore.credentials import CredentialBroker
-from mpcore.http_guard import IngressPolicy
+from mpcore.http_guard import IngressPolicy, check_safe_next_url
+from mpworkspace.auth import strip_workspace_cookies
 from mpworkspace.handler_base import (
+    check_browser_ingress,
     check_ws_origin_allowed,
     identify_with_basic,
     is_navigation_request,
@@ -132,18 +134,76 @@ def _diag_write(line: str) -> None:
     sys.stderr.flush()
 
 
-class _SubPortBaseHandler(web.RequestHandler):
-    _error_text: str | None = None
+def _is_public_asset_request(method: str, path: str, spec: SubPortProxySpec) -> bool:
+    """Allow only declared, traversal-free asset paths through the unauthenticated relay."""
+    if not spec.public_assets or method not in ("GET", "HEAD") or _has_proxy_path_traversal(path):
+        return False
+    canonical = _canonical_proxy_path(path)
+    prefix = spec.mount_prefix + "/"
+    return canonical.startswith(prefix) and canonical[len(prefix):] in spec.public_assets
+
+
+class _ProxyRoute:
+    _request_context: ProxyContext | None = None
+    _public_asset = False
+
+    @property
+    def _context(self) -> ProxyContext | None:
+        return self._request_context or self.settings.get("subport")
 
     @property
     def ctx(self) -> ProxyContext:
-        """Return the proxy context bound to this application."""
-        return self.settings["subport"]
+        """Return the context of an admitted app mount or a sub-port listener."""
+        ctx = self._context
+        assert ctx is not None
+        return ctx
+
+    @property
+    def _auth(self) -> Any:
+        ctx = self._context
+        return ctx.auth if ctx is not None else self.settings["workspace_auth"]
+
+    def _is_navigation(self) -> bool:
+        ctx = self._context
+        if ctx is None or ctx.spec.loopback_only:
+            return self.request.method in ("GET", "HEAD") and self.request.headers.get("Sec-Fetch-Mode") == "navigate"
+        return is_navigation_request(self.request)
+
+    def _check_ingress(self) -> tuple[bool, int, str]:
+        ctx = self._context
+        policy = ctx.ingress_for(self.request) if ctx is not None else IngressPolicy(
+            allowed_origins=self.settings["workspace_ingress"].allowed_origins | _listener_origins(self.request),
+            allow_cross_site_navigation=False,
+        )
+        if not _host_allowed(self.request.host, self.request.protocol, policy,
+                             serve_entrance=bool(self.settings.get("serve_entrance"))):
+            return False, 403, "untrusted_host"
+        if ctx is None or ctx.spec.mount_prefix:
+            return check_browser_ingress(self.request.method, self.request.headers,
+                                         is_navigation=self._is_navigation(), policy=policy)
+        return _check_subport_fetch_metadata(self.request.method, self.request.headers, spec=ctx.spec, policy=policy)
+
+    def _uri(self) -> str:
+        uri = self.request.uri or "/"
+        spec = self.ctx.spec
+        return uri.removeprefix(spec.mount_prefix) if spec.strip_prefix else uri
+
+    async def _resolve_identity(self) -> bytes | None:
+        ctx = self._context
+        if self.settings.get("serve_entrance") and (ctx is None or ctx.spec.loopback_only):
+            return self._auth.identify(self)
+        return await identify_with_basic(self, self._auth, asyncio.to_thread)
+
+
+class _SubPortBaseHandler(_ProxyRoute, web.RequestHandler):
+    _error_text: str | None = None
 
     def set_default_headers(self) -> None:
-        """Apply nosniff and the frame-ancestors policy; caching stays the upstream's decision."""
+        """Apply nosniff and the built-in frame-ancestors policy."""
         self.set_header("X-Content-Type-Options", "nosniff")
-        self.set_header("Content-Security-Policy", self.settings["subport"].frame_policy)
+        ctx = self.settings.get("subport")
+        if ctx is not None and ctx.frame_policy:
+            self.set_header("Content-Security-Policy", ctx.frame_policy)
 
     def compute_etag(self) -> str | None:
         """Disable Tornado's own ETag negotiation; proxied validators belong to the upstream."""
@@ -154,9 +214,10 @@ class _SubPortBaseHandler(web.RequestHandler):
         raise web.HTTPError(status_code)
 
     def _diag(self, authed: bool) -> None:
-        mode = self.ctx.log_mode
-        if mode == "off":
+        ctx = self._context
+        if ctx is None or ctx.log_mode == "off":
             return
+        mode = ctx.log_mode
         request = self.request
         dest = request.headers.get("Sec-Fetch-Dest")
         if mode == "all" or not authed or self._finished or dest in ("document", "iframe") \
@@ -166,27 +227,26 @@ class _SubPortBaseHandler(web.RequestHandler):
 
     async def _admit(self) -> bool:
         """Fetch Metadata / embed-only gate, then identity; unauthenticated navigations go to the login page."""
-        policy = self.ctx.ingress_for(self.request)
-        serve_entrance = bool(self.settings.get("serve_entrance"))
-        if not _host_allowed(self.request.host, self.request.protocol, policy, serve_entrance=serve_entrance):
-            self._deny(403, assets.CATALOG.message("proxy.forbidden"))
-        allowed, status_code, reason = _check_subport_fetch_metadata(
-            self.request.method,
-            self.request.headers,
-            spec=self.ctx.spec,
-            policy=policy,
-        )
+        ctx = self._context
+        allowed, status_code, reason = self._check_ingress()
         if not allowed:
-            self._diag(bool(_subport_identity(self, self.ctx.auth)))
+            if ctx is not None and reason != "untrusted_host":
+                self._diag(_subport_identity(self, ctx.auth))
             self._deny(status_code, "" if reason.startswith("embed_only") else assets.CATALOG.message("proxy.forbidden"))
-        identity = await identify_with_basic(self, self.ctx.auth, asyncio.to_thread)
+        if ctx is not None and _is_public_asset_request(self.request.method, self.request.path, ctx.spec):
+            self._public_asset = True
+            return True
+        identity = await self._resolve_identity()
         if identity:
             self.current_user = identity
             self._diag(True)
             return True
-        if is_navigation_request(self.request):
-            target = login_redirect_url(self.request, workspace_port=self.ctx.workspace_port,
-                                        serve_entrance=serve_entrance)
+        if self._is_navigation():
+            if ctx is None or ctx.spec.mount_prefix:
+                target = "/login?" + urlencode({"next": check_safe_next_url(self.request.uri or "/")})
+            else:
+                target = login_redirect_url(self.request, workspace_port=ctx.workspace_port,
+                                            serve_entrance=bool(self.settings.get("serve_entrance")))
             if target is not None:
                 self.redirect(target)
                 self._diag(False)
@@ -203,7 +263,7 @@ class _SubPortBaseHandler(web.RequestHandler):
         self.set_header("Content-Type", "text/plain; charset=UTF-8")
         self.set_header("Cache-Control", "no-store")
         if status_code == 401:
-            accepts_basic = getattr(self.ctx.auth, "accepts_basic", None)
+            accepts_basic = getattr(self._auth, "accepts_basic", None)
             if not callable(accepts_basic) or accepts_basic(self):
                 self.set_header("WWW-Authenticate", 'Basic realm="Workspace"')
             self.finish(ui_text("auth.required"))
@@ -311,6 +371,15 @@ class _HttpProxyHandler(_SubPortBaseHandler):
         """Gate the request and bound the streamed request body (16 MiB, the legacy buffer cap)."""
         if not await self._admit():
             return
+        ctx = self._context
+        if ctx is None:
+            raise web.HTTPError(404)
+        if self.request.path == ctx.spec.mount_prefix:
+            target = ctx.spec.mount_prefix + "/"
+            if self.request.query:
+                target += "?" + self.request.query
+            self.redirect(target, status=308)
+            return
         self._body = prepare_bounded_body(self.request, PROXY_BODY_LIMIT)
 
     def data_received(self, chunk: bytes) -> None:
@@ -342,7 +411,7 @@ class _HttpProxyHandler(_SubPortBaseHandler):
         spec = ctx.spec
         request = self.request
         path = request.path
-        uri = request.uri or "/"
+        uri = self._uri()
         if _has_proxy_path_traversal(path):
             self._fail_text(400, "invalid path\n")
             return
@@ -360,10 +429,11 @@ class _HttpProxyHandler(_SubPortBaseHandler):
             name=spec.name, method=request.method, path=norm_path, uri=request.uri or "/",
             cpa_seed_key=seed.reveal() if seed is not None else None,
         )
-        # Admin upstreams only see the server-held session, never browser cookies.
+        keep_cookie = not self._public_asset and ctx.admin_session is None and spec.forward_cookies
         headers = _build_forwarded_headers(
             request.headers, spec, ctx.broker, path=norm_path, rules=ctx.rules, resolved=resolved,
-            strip_forwarded=spec.name == "cpa", keep_cookie=ctx.admin_session is None,
+            strip_forwarded=spec.name == "cpa" or spec.loopback_only, keep_cookie=keep_cookie,
+            strip_authorization=spec.strip_authorization or self._public_asset,
         )
         drop_headers(headers, rewrite.conditional_headers_to_drop(accept, request.headers.get("Sec-Fetch-Dest") or ""))
         target = _proxy_target_url(spec.upstream_url, uri)
@@ -373,10 +443,10 @@ class _HttpProxyHandler(_SubPortBaseHandler):
             if not token:
                 self._fail_text(503, ctx.admin_session_unavailable_message())
                 return
-        wants_events = ctx.admin_session is not None and "text/event-stream" in accept.lower()
+        wants_admin_events = ctx.admin_session is not None and "text/event-stream" in accept.lower()
         try:
             async with asyncio.timeout(ctx.settings.request_timeout_s) as deadline:
-                await self._exchange(target, headers, rewrite, token, wants_events=wants_events, deadline=deadline)
+                await self._exchange(target, headers, rewrite, token, wants_admin_events=wants_admin_events, deadline=deadline)
         except TimeoutError as exc:
             if not self._headers_written:
                 self._fail_text(502, assets.CATALOG.message("proxy.upstream_unreachable", error=type(exc).__name__))
@@ -414,11 +484,12 @@ class _HttpProxyHandler(_SubPortBaseHandler):
         rewrite: RewriteRequest,
         token: str,
         *,
-        wants_events: bool,
+        wants_admin_events: bool,
         deadline: asyncio.Timeout,
     ) -> None:
         ctx = self.ctx
         admin = ctx.admin_session
+        wants_events = wants_admin_events or ctx.spec.loopback_only
         try:
             resp = await self._open(target, headers, wants_events=wants_events)
         except httpx.HTTPError as exc:
@@ -430,7 +501,7 @@ class _HttpProxyHandler(_SubPortBaseHandler):
             if admin is not None and token:
                 stale = False
                 status = resp.status_code
-                if wants_events:
+                if wants_admin_events:
                     stale = status == 401
                 elif status == 401 or (rewrite.path == admin.profile.session_path and status == 200):
                     buffered, complete = await _read_bounded(chunks, REWRITE_BODY_LIMIT)
@@ -446,15 +517,19 @@ class _HttpProxyHandler(_SubPortBaseHandler):
                             return
                         chunks = resp.aiter_raw()
                         buffered, complete = b"", False
-                    elif wants_events:
+                    elif wants_admin_events:
                         self.set_status(502)
                         self.finish()
                         return
-            admin_events = wants_events and resp.is_success and _mime(resp.headers.get("content-type", "")) == "text/event-stream"
-            if admin_events:
-                # Replace the normal deadline with the existing SSE cap and disconnect watcher.
+            is_sse_stream = resp.is_success and _mime(resp.headers.get("content-type", "")) == "text/event-stream"
+            admin_events = wants_admin_events and is_sse_stream
+            app_events = ctx.spec.loopback_only and is_sse_stream
+            if admin_events or app_events:
+                # Header arrival and non-SSE bodies retain the normal request deadline.
                 deadline.reschedule(None)
-            await self._respond(resp, chunks, rewrite, buffered, complete, admin_events=admin_events)
+            limit = ctx.settings.admin_stream_max_seconds if admin_events else ctx.spec.stream_max_seconds
+            await self._respond(resp, chunks, rewrite, buffered, complete,
+                                events=admin_events or app_events, max_seconds=limit)
         except httpx.HTTPError as exc:
             if not self._headers_written:
                 self._unreachable(exc)
@@ -471,10 +546,14 @@ class _HttpProxyHandler(_SubPortBaseHandler):
         buffered: bytes,
         complete: bool,
         *,
-        admin_events: bool,
+        events: bool,
+        max_seconds: float | None,
     ) -> None:
         status = resp.status_code
         content_type = resp.headers.get("content-type") or ""
+        if self._public_asset and _mime(content_type) in ("text/html", "application/xhtml+xml"):
+            self._fail_text(404, "not found\n")
+            return
         content_encoding = resp.headers.get("content-encoding")
         if not complete and not buffered and rewrite.wants_body(status, content_type, content_encoding):
             buffered, complete = await _read_bounded(chunks, REWRITE_BODY_LIMIT)
@@ -484,12 +563,11 @@ class _HttpProxyHandler(_SubPortBaseHandler):
             result = rewrite_body(rewrite, status, content_type, content_encoding, buffered)
             buffered, no_store, drop_integrity = result.body, result.no_store, result.drop_integrity
         sse = "text/event-stream" in content_type.lower()
-        self._emit_head(resp, no_store=no_store, drop_integrity=drop_integrity, events=admin_events)
+        self._emit_head(resp, no_store=no_store, drop_integrity=drop_integrity, events=events)
         if buffered:
             self.write(buffered)
         if not complete:
-            limit = self.ctx.settings.admin_stream_max_seconds if admin_events else None
-            if await self._pump(chunks, watch_close=sse or admin_events, max_seconds=limit) is False:
+            if not await self._pump(chunks, watch_close=sse or events, max_seconds=max_seconds if events else None):
                 return
         if not self._finished:
             self.finish()
@@ -506,8 +584,11 @@ class _HttpProxyHandler(_SubPortBaseHandler):
         skip = (lambda key, value: key == "set-cookie" and is_session_set_cookie(value, profile=admin.profile)) \
             if admin is not None else None
         self.clear_header("Content-Type")
-        copy_response_headers(self, pairs, drop, skip=skip)
-        self.set_header("Content-Security-Policy", self.ctx.frame_policy)
+        spec = self.ctx.spec
+        copy_response_headers(self, pairs, drop, skip=skip, mount_prefix=spec.mount_prefix,
+                              strip_prefix=spec.strip_prefix, public_asset=self._public_asset)
+        if self.ctx.frame_policy:
+            self.set_header("Content-Security-Policy", self.ctx.frame_policy)
         if no_store or events:
             self.set_header("Cache-Control", "no-store")
         if events:
@@ -544,7 +625,7 @@ class _HttpProxyHandler(_SubPortBaseHandler):
             return False
 
 
-class _WsProxyHandler(websocket.WebSocketHandler):
+class _WsProxyHandler(_ProxyRoute, websocket.WebSocketHandler):
     def initialize(self) -> None:
         """Reset per-connection relay state."""
         self._upstream_ws: Any = None
@@ -557,15 +638,11 @@ class _WsProxyHandler(websocket.WebSocketHandler):
         """Snapshot the listener socket's origins before Tornado detaches request.connection on upgrade."""
         self._socket_origins = _listener_origins(self.request)
 
-    @property
-    def ctx(self) -> ProxyContext:
-        """Return the proxy context bound to this application."""
-        return self.settings["subport"]
-
     def check_origin(self, origin: str) -> bool:
         """Require a trusted or listener-derived Origin; the Host header is ignored."""
-        ws_origins = self.ctx.base_origins | (self._socket_origins or _listener_origins(self.request))
-        return check_ws_origin_allowed({"Origin": origin}, ws_origins)
+        ctx = self._context
+        origins = ctx.base_origins if ctx is not None else self.settings["workspace_ingress"].allowed_origins
+        return check_ws_origin_allowed({"Origin": origin}, origins | (self._socket_origins or _listener_origins(self.request)))
 
     def _check_cross_origin(self, check: Any) -> str | None:
         """Always consult check_origin when Origin is present; ignore Host and Sec-Fetch-Site.
@@ -605,13 +682,16 @@ class _WsProxyHandler(websocket.WebSocketHandler):
 
     async def open(self, *_args: Any) -> None:
         """Gate (4403 Origin, 4401 identity), then connect upstream with name-selected injections."""
-        ctx = self.ctx
         if self._origin_denied():
             return
-        if not _subport_identity(self, ctx.auth):
+        if not _subport_identity(self, self._auth):
             self.close(code=4401, reason="unauthorized")
             return
-        uri = self.request.uri or "/"
+        ctx = self._context
+        if ctx is None:
+            self.close(code=4404, reason="not found")
+            return
+        uri = self._uri()
         if ctx.spec.name == "code":
             inst, uri = pop_query_param(uri, CODE_INST_PARAM)
             if not self._admit_code_instance(inst):
@@ -625,19 +705,25 @@ class _WsProxyHandler(websocket.WebSocketHandler):
         norm_path = _canonical_proxy_path(path)
         try:
             resolved = await resolve_secrets(ctx.broker, secrets_needed(ctx.rules, norm_path, websocket=True))
-            from mpworkspace.auth import strip_workspace_cookies
-            cookie = strip_workspace_cookies(self.request.headers.get("Cookie") or "") or None
+            cookie = None
             if ctx.admin_session is not None:
                 cookie = await self._admin_cookie()
                 if not cookie:
                     self.close(code=1011, reason="Upstream admin session unavailable.")
                     return
+            elif ctx.spec.forward_cookies:
+                cookie = strip_workspace_cookies(self.request.headers.get("Cookie") or "") or None
         except CredentialUnavailableError as exc:
             _LOG.warning("sub-port %s websocket: %s", ctx.spec.name, exc)
             self._release_code_instance()
             self.close(code=1011, reason="Upstream credential unavailable.")
             return
         headers = build_ws_upstream_headers(ctx.rules, ctx.broker, norm_path, resolved=resolved, cookie=cookie)
+        connect_address: dict[str, Any] = {}
+        if ctx.spec.loopback_only:
+            # Pin the validated WebApp endpoint; websockets refuses cross-origin redirects when pinned.
+            up_parts = urlsplit(ctx.spec.upstream_url)
+            connect_address = {"host": up_parts.hostname, "port": up_parts.port or (443 if up_parts.scheme == "https" else 80)}
         try:
             upstream = await websockets.connect(
                 _proxy_target_url(ctx.spec.upstream_url, uri, websocket=True),
@@ -648,6 +734,7 @@ class _WsProxyHandler(websocket.WebSocketHandler):
                 ping_timeout=30.0,
                 max_size=WS_MAX_MESSAGE_BYTES,
                 proxy=None,
+                **connect_address,
             )
         except Exception:
             self._release_code_instance()
@@ -713,9 +800,50 @@ class _WsProxyHandler(websocket.WebSocketHandler):
                 pass
 
 
+def _path_app_context(handler: web.RequestHandler, slug: str) -> ProxyContext | None:
+    """Resolve a mounted app against the live registry and Workspace ingress policy."""
+    settings = handler.settings
+    app = settings["workspace_web_apps"].get_path_app(slug)
+    if app is None:
+        return None
+    proxy_settings = settings["workspace_app_proxy_settings"]
+    return ProxyContext(
+        spec=app.proxy_spec(), settings=proxy_settings, rules=(), auth=settings["workspace_auth"],
+        broker=settings["workspace_app_broker"], client=settings["workspace_app_proxy_client"],
+        frame_policy="frame-ancestors 'self'", base_origins=settings["workspace_ingress"].allowed_origins,
+        code_owner=None, admin_session=None, workspace_port=settings["workspace_config"].public_port,
+        log_mode=proxy_settings.proxy_log_mode(),
+    )
+
+
+class _AppHttpProxyHandler(_HttpProxyHandler):
+    async def prepare(self) -> None:
+        self._request_context = _path_app_context(self, self.path_args[0])
+        await super().prepare()
+
+
+class _AppWsProxyHandler(_WsProxyHandler):
+    def _check_cross_origin(self, check: Any) -> str | None:
+        # The app route expresses origin failures uniformly as 4403 in open().
+        return None
+
+    async def open(self, *_args: Any) -> None:
+        slug = self.request.path.removeprefix("/apps/").partition("/")[0]
+        self._request_context = _path_app_context(self, slug)
+        await super().open()
+
+
 class _WsUpgradeMatcher(routing.Matcher):
     def match(self, request: Any) -> dict[str, Any] | None:
         """Route requests carrying Upgrade: websocket (any path) to the WebSocket relay."""
         if (request.headers.get("Upgrade") or "").strip().lower() == "websocket":
             return {"path_args": [request.path]}
         return None
+
+
+class _PathWsUpgradeMatcher(_WsUpgradeMatcher):
+    def __init__(self, prefix: str = "/apps/") -> None:
+        self.prefix = prefix
+
+    def match(self, request: Any) -> dict[str, Any] | None:
+        return super().match(request) if request.path.startswith(self.prefix) else None

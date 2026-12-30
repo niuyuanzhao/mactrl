@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 from mpcore.credentials import CredentialBroker, SecretRef, SecretValue
 from mpcore.http_guard import _normalize_origin
-from mpworkspace.auth import strip_workspace_cookies
+from mpworkspace.auth import SESSION_COOKIE, SIGNOUT_COOKIE, strip_workspace_cookies
 from mpworkspace.proxy.settings import HeaderInjection, SubPortProxySpec, SubPortSettings, injection_rules
 
 _HOP_BY_HOP_HEADERS = frozenset({
@@ -156,17 +156,19 @@ def _build_forwarded_headers(
     resolved: ResolvedSecrets | None = None,
     strip_forwarded: bool = False,
     keep_cookie: bool = False,
+    strip_authorization: bool = False,
 ) -> dict[str, str]:
     """Build upstream HTTP request headers: drop hop-by-hop (and cookies unless kept), pin identity, inject."""
     pairs = _header_pairs(headers)
-    strip = _STRIP_REQUEST_HEADERS | _connection_tokens(pairs)
-    if keep_cookie:
-        strip = strip - {"cookie"}
+    strip = (_STRIP_REQUEST_HEADERS - {"cookie"} if keep_cookie else _STRIP_REQUEST_HEADERS) | _connection_tokens(pairs)
     if strip_forwarded:
-        strip = strip | FORWARDED_IDENTITY_HEADERS
+        strip |= FORWARDED_IDENTITY_HEADERS
+    if spec.strip_authorization or strip_authorization:
+        strip |= {"authorization"}
     out: dict[str, str] = {}
     for key, value in pairs:
-        if key.lower() in strip:
+        lowered = key.lower()
+        if lowered in strip or lowered.startswith("tailscale-user-"):
             continue
         if key.lower() == "cookie":
             value = strip_workspace_cookies(value)
@@ -254,13 +256,24 @@ def copy_response_headers(
     drop: frozenset[str] | set[str],
     *,
     skip: Callable[[str, str], bool] | None = None,
+    mount_prefix: str = "",
+    strip_prefix: bool = False,
+    public_asset: bool = False,
 ) -> None:
-    """Relay upstream headers: the first occurrence replaces handler defaults, repeats are appended."""
+    """Copy upstream headers while protecting Workspace cookies and path-mounted browser scopes."""
     seen: set[str] = set()
     for key, value in pairs:
         lowered = key.lower()
         if lowered in drop or (skip is not None and skip(lowered, value)):
             continue
+        if lowered == "set-cookie" and (public_asset or value.split("=", 1)[0].strip().lower() in (SESSION_COOKIE, SIGNOUT_COOKIE)):
+            continue
+        if mount_prefix:
+            if lowered == "service-worker-allowed":
+                handler.set_header(key, mount_prefix + "/")
+                continue
+            if lowered == "location" and strip_prefix and value.startswith("/") and not value.startswith("//"):
+                value = mount_prefix + value
         if lowered in seen:
             handler.add_header(key, value)
         else:

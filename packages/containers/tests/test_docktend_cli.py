@@ -169,7 +169,7 @@ def test_standalone_cli_sync_vs_upgrade_inventory_completions_and_subcommands(tm
 
     # completions subcommands & stacks.
     code, out, _ = _run_cli(tmp_path, ["completions"])
-    assert code == 0 and {"up", "down", "upgrade", "sync", "logs", "list", "inventory"} <= set(out.split())
+    assert code == 0 and {"up", "down", "upgrade", "sync", "logs", "list", "inventory", "browser-login"} <= set(out.split())
     code, out, _ = _run_cli(tmp_path, ["--config", str(cfg), "completions", "stacks"])
     assert code == 0 and "aistudio2api" in out.split() and "gateway" in out.split()
 
@@ -240,7 +240,7 @@ def test_help_on_every_command_returns_zero_with_zero_side_effects(tmp_path, mon
     assert code == 2 and "--config requires" in err
 
     # Every subcommand with -h and --help, both without --config and with --config (even nonexistent path).
-    all_cmds = (*COMMANDS, "inventory", "completions", "uninstall")
+    all_cmds = (*COMMANDS, "inventory", "completions", "uninstall", "gemini-web", "browser-login")
     for cmd in all_cmds:
         for flag in ("--help", "-h"):
             for prefix in ([], ["--config", str(cfg)], ["--config", str(tmp_path / "does-not-exist.yaml")]):
@@ -261,6 +261,8 @@ def test_help_on_every_command_returns_zero_with_zero_side_effects(tmp_path, mon
     for argv in positional_help_cases:
         code, out, err = _run_cli(tmp_path, argv, fake)
         assert code == 0 and not err and "usage: mactrl-docker " in out, (argv, code, out, err)
+    code, out, err = _run_cli(tmp_path, ["browser-login", "capture", "--help"], fake)
+    assert code == 0 and not err and "--out PATH" in out and "--timeout-s" in out
     assert fake.calls == []
 
 

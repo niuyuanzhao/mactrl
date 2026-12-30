@@ -22,6 +22,7 @@ import socket
 import sys
 from types import SimpleNamespace
 from typing import Any, TextIO
+from urllib.parse import urlsplit
 
 from mpcore.launchd import LaunchdAdapter, ServiceSpec
 from mpcore.paths import cache_dir as _core_cache_dir, state_dir as _core_state_dir
@@ -29,8 +30,9 @@ from mpcore.plugin_manifest import load_service_profile_bundle
 from mpcore.process import ProcessResult, run_argv
 from mpcore.reconcile import PlanAction
 from mpworkspace.admin_cli import run_passwd
-from mpworkspace.proxy import default_subport_specs
+from mpworkspace.proxy.settings import SubPortProxySpec, all_subport_specs
 from mpworkspace.serve_map import DEFAULT_SERVE_OFFSET, apply_serve_map, compute_serve_map, resolve_tailscale_bin
+from mpworkspace.web_apps import WebAppsRegistry, resolve_web_apps_path
 
 # Launchctl and tailscale calls pass argv only; test calls add run_argv keyword arguments.
 RunnerFn = Callable[..., ProcessResult]
@@ -132,6 +134,14 @@ def _restart(spec: ServiceSpec, runner: RunnerFn | None, out: TextIO) -> int:
     return 0
 
 
+def _service_proxies(spec: ServiceSpec, port: int, serve_offset: int) -> tuple[SubPortProxySpec, ...]:
+    if "--enable-proxies" not in spec.program_arguments:
+        return ()
+    path = resolve_web_apps_path(service_flag(spec, "web-apps-file"), service_flag(spec, "bundle-settings"))
+    registry = WebAppsRegistry(path, base_port=port, serve_offset=serve_offset)
+    return all_subport_specs(registry.to_subport_specs(port))
+
+
 def _status(spec: ServiceSpec, runner: RunnerFn | None, out: TextIO, probe: Callable[[int], bool]) -> int:
     adapter = _adapter(spec, runner)
     plist = Path(os.path.expanduser(spec.plist_dir or _DEFAULT_PLIST_DIR)) / f"{spec.label}.plist"
@@ -153,17 +163,22 @@ def _status(spec: ServiceSpec, runner: RunnerFn | None, out: TextIO, probe: Call
     out.write(f"local        : {'yes' if probe(port) else 'no'}  http://127.0.0.1:{port}/\n")
     if offset:
         out.write(f"serve entry  : {'yes' if probe(port + offset) else 'no'}  127.0.0.1:{port + offset}\n")
-    if "--enable-proxies" in spec.program_arguments:
-        for proxy in default_subport_specs():
-            proxy_port = port + proxy.port_offset
-            upstream_port = int(proxy.upstream_url.rsplit(":", 1)[-1].split("/", 1)[0])
-            if not probe(proxy_port):
-                state = f"no (proxy port :{proxy_port} not listening)"
-            elif not probe(upstream_port):
-                state = "proxy up, login helper idle" if proxy.transient else f"proxy up, upstream :{upstream_port} down"
-            else:
-                state = f"yes  :{proxy_port} -> :{upstream_port}"
-            out.write(f"{proxy.name:<13}: {state}\n")
+    try:
+        proxies = _service_proxies(spec, port, offset)
+    except ValueError as exc:
+        out.write(f"Invalid WebApp declarations: {exc}\n")
+        return 1
+    for proxy in proxies:
+        proxy_port = port + proxy.port_offset
+        upstream = urlsplit(proxy.upstream_url)
+        upstream_port = upstream.port or (443 if upstream.scheme == "https" else 80)
+        if not probe(proxy_port):
+            state = f"no (proxy port :{proxy_port} not listening)"
+        elif not probe(upstream_port):
+            state = "proxy up, login helper idle" if proxy.transient else f"proxy up, upstream :{upstream_port} down"
+        else:
+            state = f"yes  :{proxy_port} -> :{upstream_port}"
+        out.write(f"{proxy.name:<13}: {state}\n")
     return 0
 
 
@@ -177,8 +192,12 @@ def _serve(spec: ServiceSpec, argv: Sequence[str], runner: RunnerFn | None, out:
     if offset == 0:
         out.write("The serve entrance is disabled (--serve-offset 0); nothing to map.\n")
         return 1
-    proxies = default_subport_specs() if "--enable-proxies" in spec.program_arguments else ()
-    mappings = compute_serve_map(int(port_text), proxies, serve_offset=offset)
+    try:
+        proxies = _service_proxies(spec, int(port_text), offset)
+        mappings = compute_serve_map(int(port_text), proxies, serve_offset=offset)
+    except ValueError as exc:
+        out.write(f"Cannot apply the serve map: {exc}\n")
+        return 1
     tailscale = resolve_tailscale_bin(argv[0] if argv else None)
     if tailscale is None:
         out.write("tailscale CLI not found; phones cannot use HTTPS until the serve map is applied.\n")

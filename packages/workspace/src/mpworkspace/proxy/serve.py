@@ -14,7 +14,7 @@ from tornado.netutil import bind_sockets
 
 from mpworkspace.proxy.app import close_subport_proxy_app, create_subport_proxy_app
 from mpworkspace.proxy.code_owner import CodeOwnerService
-from mpworkspace.proxy.settings import default_subport_specs
+from mpworkspace.proxy.settings import SubPortProxySpec, all_subport_specs
 
 PROXY_MAX_BUFFER_BYTES = 16 * 1024 * 1024
 _SERVE_ENTRANCE_HOST = "127.0.0.1"
@@ -83,11 +83,12 @@ async def start_subport_proxies(
     auth: Any,
     main_origin: str,
     upstreams: Mapping[str, str] | None = None,
+    extra_specs: Sequence[SubPortProxySpec] = (),
     trusted_origins: Iterable[str] | None = None,
     bind: Callable[..., list[socket.socket]] = bind_sockets,
     warn: Callable[[str], None] = _stderr,
 ) -> SubPortStartup:
-    """Bind every proxy on each listen host (main port + offset) plus its loopback serve entrance.
+    """Bind built-in and declared proxies at their offsets, plus their loopback serve entrances.
 
     ``hosts`` is the main listen address followed by every ``--extra-host``. A port that fails
     to bind is reported through ``warn`` and skipped; the other listeners still start.
@@ -97,7 +98,7 @@ async def start_subport_proxies(
     startup = SubPortStartup()
     origins = frozenset(trusted_origins) if trusted_origins is not None else None
     try:
-        for spec in default_subport_specs(upstreams):
+        for spec in all_subport_specs(extra_specs, upstreams):
             owner = code_owner if spec.name == "code" else None
             app = create_subport_proxy_app(
                 config, spec, code_owner=owner, main_origin=main_origin, auth=auth,

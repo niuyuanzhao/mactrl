@@ -2,6 +2,9 @@
 import { detectContentEndFromText, detectScrollDelta } from './math-reflow.js';
 import { attachGestureSurface, getSharedScreenSnapshot, invalidateScreenSnapshot, terminalGrid } from './surface.js';
 import { NARROW_MEDIA_QUERY } from '../shared/layout-prefs.js';
+import { writeClipboardText } from '../shared/clipboard.js';
+
+export { writeClipboardText };
 
 const STRINGS = Object.freeze({
   copy: '复制',
@@ -63,32 +66,6 @@ export function selBarTop(firstTop, lastBottom, barH, hostTop, hostBottom) {
   if (above >= top) return Math.min(above, bottom);
   if (below <= bottom) return Math.max(below, top);
   return firstTop - hostTop >= hostBottom - lastBottom ? top : bottom;
-}
-
-/** Write text to the clipboard, falling back to a readonly off-screen textarea for iOS WebKit. */
-export async function writeClipboardText(text, { window: win = globalThis.window, document: doc = globalThis.document } = {}) {
-  try {
-    if (typeof win?.navigator?.clipboard?.writeText === 'function') {
-      await win.navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch { /* Fall through to execCommand shim. */ }
-  if (!doc?.body || typeof doc.execCommand !== 'function') return false;
-  const ta = doc.createElement('textarea');
-  try {
-    ta.value = text;
-    ta.readOnly = true;
-    ta.style.position = 'fixed';
-    ta.style.left = '-9999px';
-    ta.style.top = '0';
-    doc.body.appendChild(ta);
-    ta.select?.();
-    return Boolean(doc.execCommand('copy'));
-  } catch {
-    return false;
-  } finally {
-    ta.remove?.();
-  }
 }
 
 async function writeClipboardPromise(textPromise, { window: win, document: doc, writeClip }) {

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import os
 import posixpath
 import re
@@ -28,24 +28,31 @@ class SubPortProxySpec(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    name: str = Field(min_length=1, max_length=32)
-    port_offset: int = Field(ge=1, le=1000)
+    name: str = Field(min_length=1, max_length=48)
+    port_offset: int = Field(ge=1, le=65535)
     upstream_url: str = Field(min_length=1)
     embed_only: bool = False
-    serve_offset: int = Field(default=3, ge=1, le=1000)
+    serve_offset: int = Field(default=3, ge=1, le=65535)
     admin_profile: WebAdminProfile | None = None
     admin_label: str = ""
     transient: bool = False
     header_inject_secret_ref: SecretRef | None = None
     header_inject_name: str = "Authorization"
     header_inject_prefix: str = "Bearer "
+    mount_prefix: str = ""
+    strip_prefix: bool = False
+    public_assets: tuple[str, ...] = ()
+    strip_authorization: bool = False
+    stream_max_seconds: float | None = None
+    loopback_only: bool = False
+    forward_cookies: bool = True
 
     @field_validator("name")
     @classmethod
     def _validate_name(cls, value: str) -> str:
         clean = value.strip().lower()
-        if not re.fullmatch(r"[a-z0-9_-]{1,32}", clean):
-            raise ValueError("SubPortProxySpec.name must match [a-z0-9_-]{1,32}.")
+        if not re.fullmatch(r"[a-z0-9_-]{1,48}", clean):
+            raise ValueError("SubPortProxySpec.name must match [a-z0-9_-]{1,48}.")
         return clean
 
     @field_validator("upstream_url")
@@ -85,6 +92,26 @@ def default_subport_specs(
               "transient": True}),
         )
     )
+
+
+def all_subport_specs(
+    extra_specs: Sequence[SubPortProxySpec] = (), upstream_overrides: Mapping[str, str] | None = None,
+) -> tuple[SubPortProxySpec, ...]:
+    """Merge built-ins and declarative proxies with unique names and nonoverlapping listener offsets."""
+    from mpworkspace.serve_map import DEFAULT_SERVE_OFFSET
+
+    specs = default_subport_specs(upstream_overrides) + tuple(extra_specs)
+    names = {"workspace"}
+    offsets = {0, DEFAULT_SERVE_OFFSET}
+    for spec in specs:
+        if spec.name in names:
+            raise ValueError(f"Duplicate proxy name {spec.name!r}.")
+        names.add(spec.name)
+        for offset in (spec.port_offset, spec.serve_offset):
+            if offset in offsets:
+                raise ValueError(f"Proxy {spec.name!r} reuses listener offset {offset}.")
+            offsets.add(offset)
+    return specs
 
 
 class AdminSessionCredentials(BaseModel):

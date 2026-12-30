@@ -55,6 +55,8 @@ class WorkspaceConfig(BaseModel):
     stat_ttl_seconds: float = Field(default=1.5, ge=0, allow_inf_nan=False)
     modules: OptionalModules = Field(default_factory=OptionalModules)
     bundle_settings: Mapping[str, Mapping[str, Any]] = Field(default_factory=dict)
+    bundle_settings_file: Path | None = None
+    web_apps_file: Path | None = None
 
     @field_validator("static_dir")
     @classmethod
@@ -94,6 +96,12 @@ class WorkspaceConfig(BaseModel):
                 raise ValueError(f"bundle_settings[{name!r}] must be a mapping.")
             clean[name.strip().lower()] = dict(section)
         return clean
+
+    def resolved_web_apps_path(self) -> Path | None:
+        """Return the override or the WebApp file beside the bundle-settings declaration."""
+        from mpworkspace.web_apps import resolve_web_apps_path
+
+        return resolve_web_apps_path(self.web_apps_file, self.bundle_settings_file)
 
     def resolved_systerm_key_path(self) -> Path:
         """Return the systerm panel HMAC key path shared with claude-select."""

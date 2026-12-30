@@ -9,8 +9,9 @@ from pathlib import Path
 import sys
 
 from mpworkspace.auth import encode_password_record, write_password_file
-from mpworkspace.proxy import default_subport_specs
+from mpworkspace.proxy.settings import all_subport_specs
 from mpworkspace.serve_map import DEFAULT_SERVE_OFFSET, apply_serve_map, compute_serve_map, resolve_tailscale_bin
+from mpworkspace.web_apps import WebAppsRegistry, resolve_web_apps_path
 
 ADMIN_COMMANDS = frozenset({"passwd", "serve-map"})
 
@@ -51,12 +52,20 @@ def run_serve_map(argv: Sequence[str]) -> int:
     parser.add_argument("--port", type=int, required=True, help="Workspace main port (for example 8850).")
     parser.add_argument("--serve-offset", type=int, default=DEFAULT_SERVE_OFFSET)
     parser.add_argument("--no-proxies", action="store_true", help="Map only the main workspace port.")
+    parser.add_argument("--bundle-settings", type=Path, default=None, help="Bundle settings file.")
+    parser.add_argument("--web-apps-file", type=Path, default=None,
+                        help="WebApp declarations (default: web-apps.yaml next to --bundle-settings).")
     parser.add_argument("--apply", action="store_true", help="Run tailscale serve for every mapping.")
     parser.add_argument("--tailscale-bin", default=None, help="Path to the tailscale CLI.")
     args = parser.parse_args(argv)
     try:
-        mappings = compute_serve_map(args.port, () if args.no_proxies else default_subport_specs(),
-                                     serve_offset=args.serve_offset)
+        path = resolve_web_apps_path(args.web_apps_file, args.bundle_settings)
+        registry = WebAppsRegistry(path, base_port=args.port, serve_offset=args.serve_offset)
+        extra = () if args.no_proxies else registry.to_subport_specs(args.port)
+        if args.apply and extra:
+            raise ValueError("Declarative WebApp listeners are not active; print the map without --apply.")
+        proxies = () if args.no_proxies else all_subport_specs(extra)
+        mappings = compute_serve_map(args.port, proxies, serve_offset=args.serve_offset)
     except ValueError as exc:
         sys.stderr.write(f"serve-map: {exc}\n")
         return 2

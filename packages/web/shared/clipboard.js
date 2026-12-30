@@ -350,3 +350,29 @@ export function createPasteArbiter({
     },
   };
 }
+
+/** Write text to the clipboard, falling back to a readonly off-screen textarea for iOS WebKit. */
+export async function writeClipboardText(text, { window: win = globalThis.window, document: doc = globalThis.document } = {}) {
+  try {
+    if (typeof win?.navigator?.clipboard?.writeText === 'function') {
+      await win.navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch { /* Fall through to execCommand shim. */ }
+  if (!doc?.body || typeof doc.execCommand !== 'function') return false;
+  const ta = doc.createElement('textarea');
+  try {
+    ta.value = text;
+    ta.readOnly = true;
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    ta.style.top = '0';
+    doc.body.appendChild(ta);
+    ta.select?.();
+    return Boolean(doc.execCommand('copy'));
+  } catch {
+    return false;
+  } finally {
+    ta.remove?.();
+  }
+}

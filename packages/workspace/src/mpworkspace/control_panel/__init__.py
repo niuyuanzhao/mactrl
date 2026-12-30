@@ -18,6 +18,7 @@ from mpworkspace.bundles import BundleContext
 from mpworkspace.config import WorkspaceConfig
 from mpworkspace.control_panel.alerts import AlertCenter, AlertSink
 from mpworkspace.control_panel.alert_probes import AlertProbes, ServiceAlerts
+from mpworkspace.control_panel.apps import AppsHandler
 from mpworkspace.control_panel.claude import ClaudePanel
 from mpworkspace.control_panel.colab import ColabService, open_ccu_store
 from mpworkspace.control_panel.common import MSG, PanelReply, bad_request, make_handler
@@ -285,6 +286,7 @@ class ControlPanelBundle:
             return (pattern, make_handler(base, get=get, post=post, **replies))
 
         return (
+            (r"/api/apps/?", AppsHandler),
             route(r"/api/web-bridges/?", get=_no_query(s.web_bridges.status)),
             route(r"/api/web-bridges/gw/login/?", post=s.web_bridges.login.start),
             route(r"/api/web-bridges/gw/login/cancel/?", post=s.web_bridges.login.cancel),

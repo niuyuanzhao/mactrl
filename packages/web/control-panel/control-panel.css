@@ -845,7 +845,7 @@
 .cp-claude .cnm { font-size: 12px; font-weight: 600; color: var(--cp-fg); }
 .cp-claude .ctop .cnm { flex: 1; min-width: 0; }
 .cp-claude .chook .cnm { min-width: min(100%, 10ch); overflow-wrap: anywhere; text-wrap: balance; }
-.cp-claude .cwhy { color: var(--cp-dim); font-size: 11px; line-height: 1.5; margin-top: 2px; }
+:is(.cp-claude, .cp-apps) .cwhy { color: var(--cp-dim); font-size: 11px; line-height: 1.5; margin-top: 2px; }
 .cp-claude .cwhy.clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 1; overflow: hidden; }
 .cp-claude .crisk { color: var(--cp-half); font-size: 11px; line-height: 1.5; margin-top: 3px; }
 .cp-claude .ccmd {
@@ -911,7 +911,7 @@
 .cp-claude .cpicklb { color: var(--cp-dim); font-size: 11px; padding-top: 12px; }
 .cp-claude .cpickrow .svc-pick { border-top: 0; padding-top: 6px; margin-top: 0; }
 /* Passive metadata pill (never a touch button; keeps compact 20px height on mobile too). */
-.cp-claude .ctag {
+:is(.cp-claude, .cp-apps) .ctag {
   flex: none;
   display: inline-flex;
   align-items: center;
@@ -957,8 +957,59 @@
 }
 .cp-claude .cdot { margin-left: 8px; font-size: 11px; }
 .cp-claude .cdot.ok { color: #6a8; }
-.cp-claude .cdot.bad { color: var(--cp-warn); }
-.cp-claude .cdot.wait { color: var(--cp-dim); }
+:is(.cp-claude, .cp-apps) .cdot.bad { color: var(--cp-warn); }
+:is(.cp-claude, .cp-apps) .cdot.wait { color: var(--cp-dim); }
+
+/* ── Apps directory ── */
+.cp-apps { grid-template-columns: repeat(auto-fill, minmax(min(400px, 100%), 1fr)); }
+.cp-apps .app-summary { min-width: 0; padding-bottom: 0; }
+.cp-apps h1 { display: inline; margin: 0 8px 0 0; font-size: 14px; color: var(--cp-fg); }
+.cp-apps .app-tailnet { box-sizing: border-box; height: auto; min-height: 20px; max-width: 100%; overflow-wrap: anywhere; }
+.cp-apps .cwhy { margin: 4px 0 0; overflow-wrap: anywhere; }
+.cp-apps .app-card .rt-nm { min-width: 0; }
+.cp-apps .cdot { display: inline-flex; flex: none; align-items: center; gap: 4px; font-size: 11px; }
+.cp-apps .cdot.ok { color: var(--cp-ok); }
+.cp-apps .app-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.cp-apps .app-url-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+.cp-apps .app-url-label { color: var(--cp-dim); font-size: 11px; }
+.cp-apps .app-url { min-width: 0; overflow-wrap: anywhere; font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; }
+.cp-apps .app-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  box-sizing: border-box;
+  height: var(--ctl-h);
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--ctl-r);
+  background: var(--cp-btn);
+  color: var(--cp-fg);
+  font: inherit;
+  font-size: 11px;
+  text-decoration: none;
+  cursor: pointer;
+}
+.cp-apps .app-action:is(:hover, :active) { background: var(--cp-btn-active); }
+.cp-apps .app-action:focus-visible { outline: 1px solid var(--cp-focus); outline-offset: 1px; }
+.cp-apps .app-open { margin-inline-start: auto; }
+.cp-apps .app-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 6px 8px;
+  border-radius: var(--cp-box-r);
+  background: var(--cp-warn-bg);
+  color: var(--cp-warn);
+}
+.cp-apps .empty { margin: 0; }
 
 /* ── Personal memory: the Claude page's cards with a toolbar, list rows and in-place forms ── */
 .cp-memory .mbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
@@ -1085,6 +1136,12 @@
   & .cp-claude .cenv button { padding: 0 14px; font-size: 13px; }
   & .cp-claude .cmore { padding: 0 12px; font-size: 12px; }
   & .cp-claude .cico { width: 44px; font-size: 15px; }
+  & .cp-apps .app-action {
+    --ctl-h: var(--ctl-lg-h, 44px);
+    --ctl-r: var(--ctl-lg-r, 10px);
+    min-width: var(--ctl-h);
+    font-size: 13px;
+  }
   & .cp-memory :is(button, select, input) {
     --ctl-h: var(--ctl-lg-h, 44px);
     --ctl-r: var(--ctl-lg-r, 10px);

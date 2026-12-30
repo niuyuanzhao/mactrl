@@ -15,7 +15,8 @@ import yaml
 
 from mpcore.credentials import CredentialBroker, SecretRef
 from mpcore.fs import file_lock
-from mpcontainers import gemini_web_login
+from mpcontainers import browser_login, cli
+from mpcontainers.browser_login import run_browser_login
 from mpcontainers.cli import main
 from mpcontainers.gemini_web_login import run_login
 from mpcontainers.prune import LOGIN_PROJECT_PREFIX, compose_projects
@@ -26,6 +27,7 @@ HELPER = "gemini-web-login"
 WEB = "gemini-web2api"
 ACCOUNT = "existing-account"
 EMAIL = "test@example.invalid"
+COOKIE = "fixture-private-cookie"
 
 
 class LoginHarness:
@@ -43,6 +45,8 @@ class LoginHarness:
         self.account = {"account_id": ACCOUNT, "email": EMAIL, "enabled": True, "state": "auth_required"}
         self.storage_email = "Test@Example.INVALID"
         self.storage_content = ""
+        self.browser_task_state = "done"
+        self.after_stop = lambda: None
         self.deployed = False
         self.running = False
         self.completed = True
@@ -73,14 +77,18 @@ class LoginHarness:
             self.deployed = self.running = True
             if self.completed:
                 self.storage.parent.mkdir(parents=True)
-                self.storage_content = json.dumps({"cookies": [{"name": "fixture"}], "origins": [],
-                                                   "aistudio2api": {"source": {"browser": "camoufox",
-                                                                              "email": self.storage_email}}})
-                self.storage.write_text(self.storage_content)
+                self.storage_content = json.dumps({"cookies": [{"name": "fixture", "value": COOKIE}],
+                                                   "origins": [{"origin": "https://example.invalid", "localStorage": [
+                                                       {"name": "fixture", "value": "日本語"},
+                                                   ]}], "aistudio2api": {"source": {"browser": "camoufox",
+                                                                                   "email": self.storage_email}}},
+                                                  ensure_ascii=False, indent=2) + "\r\n"
+                self.storage.write_bytes(self.storage_content.encode("utf-8"))
                 self.storage.chmod(0o600)
         elif is_compose(argv, "stop", HELPER):
             assert self.running
             self.running = False
+            self.after_stop()
         elif is_compose(argv, "down", HELPER):
             if self.signal_during_cleanup:
                 signal.raise_signal(signal.SIGTERM)
@@ -132,7 +140,8 @@ class LoginHarness:
             assert path == "/api/accounts/tasks"
             if self.signal_on_tasks:
                 signal.raise_signal(self.signal_on_tasks)
-            tasks = [] if not self.completed else [{"kind": "login", "view": "fixture", "state": "done",
+            tasks = [] if not self.completed else [{"kind": "login", "view": "fixture",
+                                                   "state": self.browser_task_state,
                                                    "items": [{"state": "done", "label": self.storage_email}]}]
             return httpx.Response(200, json={"tasks": tasks})
         assert request.headers["cookie"] == "gw_admin=token"
@@ -150,14 +159,24 @@ class LoginHarness:
             raise AssertionError(f"Unexpected mutation: {path}")
         return httpx.Response(200, json={"account": {**self.account, "state": state}})
 
+    def client(self):
+        return httpx.Client(transport=httpx.MockTransport(self.http))
+
     def run(self, action="login", *, timeout=5):
         out = io.StringIO()
-        code = run_login(self.manager, action, timeout, out,
-                         http_client=lambda: httpx.Client(transport=httpx.MockTransport(self.http)))
+        code = run_login(self.manager, action, timeout, out, http_client=self.client)
+        return code, self.events(out, private=(self.storage_email, EMAIL))
+
+    def capture(self, action="capture", *, output=None, timeout=5):
+        out = io.StringIO()
+        code = run_browser_login(self.manager, action, timeout, out, output=output, http_client=self.client)
+        return code, self.events(out)
+
+    def events(self, out, *, private=()):
         text = out.getvalue()
-        for private in (self.storage_email, EMAIL, "fixture-password", "unredacted-"):
-            assert private not in text
-        return code, [json.loads(line) for line in text.splitlines()]
+        for secret in (*private, COOKIE, "fixture-password", "unredacted-", "ADMIN_PASSWORD"):
+            assert secret not in text
+        return [json.loads(line) for line in text.splitlines()]
 
     def assert_removed(self):
         assert not self.deployed
@@ -265,7 +284,7 @@ def test_orphaned_running_helper_is_leftover_not_running(harness):
 
 
 def test_orphaned_compose_child_fences_sweep_until_it_exits(harness, monkeypatch):
-    monkeypatch.setattr(gemini_web_login, '_SWEEP_WAIT_S', .3)
+    monkeypatch.setattr(browser_login, '_SWEEP_WAIT_S', .3)
     harness.data.mkdir()
     harness.deployed = True
     with file_lock(harness.fence) as fd:
@@ -330,6 +349,200 @@ def test_status_and_help_via_standalone_cli(harness, tmp_path):
     for invalid in (['--timeout-s', 'nan'], ['--timeout-s', '0'], ['--status', '--cancel'], ['--cancel', '--timeout-s', '2']):
         assert main(['--config', str(cfg), 'gemini-web', 'login', *invalid], ports=harness.manager.ports) == 2
     assert len(harness.docker.calls) == calls
+
+
+@pytest.fixture
+def browser_cli(harness, tmp_path, monkeypatch):
+    cfg = tmp_path / 'browser-stacks.yaml'
+    cfg.write_text(yaml.safe_dump({'stacks': {'aistudio2api': {'enabled': True}}, 'data_root': str(harness.root)}))
+
+    def capture(*args, **kwargs):
+        return run_browser_login(*args, **kwargs, http_client=harness.client)
+
+    monkeypatch.setattr(cli, 'run_browser_login', capture)
+
+    def invoke(*args):
+        out, err = io.StringIO(), io.StringIO()
+        code = main(['--config', str(cfg), 'browser-login', *args], ports=harness.manager.ports, out=out, err=err)
+        for secret in (COOKIE, 'fixture-password', 'unredacted-'):
+            assert secret not in err.getvalue()
+        return code, harness.events(out), err.getvalue()
+
+    return invoke
+
+
+@pytest.mark.parametrize('existing', [False, True])
+def test_browser_capture_dispatch_exports_exact_state_after_stop(harness, browser_cli, tmp_path, monkeypatch, existing):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    output = tmp_path / 'private' / 'exports' / 'state.json'
+    previous = output.with_name('old-hard-link.json')
+    if existing:
+        output.parent.mkdir(parents=True)
+        output.write_text('previous')
+        output.chmod(0o644)
+        os.link(output, previous)
+    publish = browser_login.stage_and_publish_pinned
+
+    def export(fd, name, data, **kwargs):
+        assert harness.deployed and not harness.running and harness.storage.is_file()
+        assert data == harness.storage.read_bytes()
+        assert output.exists() == existing
+        return publish(fd, name, data, **kwargs)
+
+    monkeypatch.setattr(browser_login, 'stage_and_publish_pinned', export)
+    code, events, err = browser_cli('capture', '--out', '~/private/exports/state.json', '--timeout-s', '5')
+    assert code == 0 and not err
+    assert [row['phase'] for row in events[:-1]] == ['starting', 'helper_ready', 'waiting_login', 'exporting', 'cleanup']
+    assert [row['url_hint'] for row in events[1:3]] == ['gwlogin', 'gwlogin']
+    assert events[-1] == {'event': 'result', 'ok': True, 'email': EMAIL, 'cookie_count': 1,
+                          'output': str(output.resolve()), 'state': 'captured'}
+    assert all(EMAIL not in str(row) for row in events[:-1])
+    assert output.read_bytes() == harness.storage_content.encode('utf-8')
+    assert output.stat().st_mode & 0o777 == 0o600
+    if existing:
+        assert previous.read_text() == 'previous' and not output.samefile(previous)
+    else:
+        assert all(parent.stat().st_mode & 0o777 == 0o700 for parent in (output.parent, output.parent.parent))
+    assert harness.requests and {port for port, *_ in harness.requests} == {12048}
+    harness.assert_removed()
+
+
+@pytest.mark.parametrize('kind', ['symlink', 'dangling', 'directory', 'fifo', 'parent', 'helper-data', 'locks', 'empty', 'dot'])
+def test_browser_capture_rejects_unsafe_output_before_docker(harness, browser_cli, tmp_path, kind):
+    output = tmp_path / 'state.json'
+    if kind in {'symlink', 'dangling'}:
+        referent = tmp_path / 'referent'
+        if kind == 'symlink':
+            referent.write_text('unchanged')
+        output.symlink_to(referent)
+    elif kind == 'directory':
+        output.mkdir()
+    elif kind == 'fifo':
+        os.mkfifo(output)
+    elif kind == 'parent':
+        referent = tmp_path / 'referent'
+        referent.mkdir()
+        output.symlink_to(referent, target_is_directory=True)
+        output = output / 'not-created' / 'state.json'
+    elif kind == 'helper-data':
+        output = harness.data.with_name(HELPER.upper()) / 'state.json'
+    elif kind == 'locks':
+        output = harness.lease
+    elif kind == 'empty':
+        output = ''
+    elif kind == 'dot':
+        output = f'{tmp_path}/not-created/.'
+    code, events, err = browser_cli('capture', '--output', str(output))
+    assert code == 2 and not err and events[-1]['error'] == 'invalid_output'
+    assert harness.docker.calls == [] and harness.requests == []
+    assert not harness.data.exists() and not harness.lease.parent.exists()
+    if kind == 'parent':
+        assert not list(referent.iterdir())
+    if kind == 'symlink':
+        assert referent.read_text() == 'unchanged'
+
+
+@pytest.mark.parametrize('timeout', ['0', '-1', 'nan', 'inf', 'no-number'])
+def test_browser_capture_rejects_invalid_timeout_before_docker(harness, browser_cli, tmp_path, timeout):
+    output = tmp_path / 'not-created' / 'state.json'
+    code, events, err = browser_cli('capture', '--out', str(output), '--timeout-s', timeout)
+    assert code == 2 and not events and '--timeout-s' in err
+    assert harness.docker.calls == [] and harness.requests == [] and not output.parent.exists()
+
+
+@pytest.mark.parametrize('owner', ['gemini-web', 'browser-login'])
+def test_browser_status_and_cancel_share_the_gemini_lease(harness, browser_cli, tmp_path, owner):
+    output = tmp_path / 'state.json'
+    idle = {'ok': True, 'state': 'idle', 'cli_active': False, 'running': False, 'data_present': False}
+    assert browser_cli('status') == (0, [idle], '')
+    assert not harness.lease.parent.exists()
+
+    # Exercise actual lock ownership by both flows, in both directions.
+    def while_owner_active():
+        active = {**idle, 'state': 'running', 'cli_active': True, 'data_present': True}
+        if owner == 'gemini-web':
+            assert browser_cli('status') == (0, [active], '')
+            for args in (('capture', '--out', str(output)), ('cancel',)):
+                code, events, err = browser_cli(*args)
+                assert code == 3 and not err and events[-1]['error'] == 'already_running'
+        else:
+            assert harness.run('status') == (0, [active])
+            for action in ('login', 'cancel'):
+                code, events = harness.run(action)
+                assert code == 3 and events[-1]['error'] == 'already_running'
+        assert not output.exists()
+
+    harness.after_stop = while_owner_active
+    assert (harness.run() if owner == 'gemini-web' else harness.capture(output=output))[0] == 0
+    harness.after_stop = lambda: None
+
+    harness.deployed = harness.running = True
+    harness.data.mkdir()
+    assert browser_cli('status') == (0, [{**idle, 'state': 'leftover', 'running': True, 'data_present': True}], '')
+    previous_requests = list(harness.requests)
+    code, events, err = browser_cli('cancel')
+    assert code == 0 and not err and events[-1] == {'event': 'result', 'ok': True, 'state': 'idle'}
+    assert harness.requests == previous_requests
+    harness.assert_removed()
+    assert browser_cli('status') == (0, [idle], '')
+
+
+def test_browser_capture_tears_down_on_write_failure(harness, tmp_path, monkeypatch):
+    output = tmp_path / 'state.json'
+
+    def fail(*_args, **_kwargs):
+        assert harness.deployed and not harness.running
+        raise OSError('unredacted-export-output')
+
+    monkeypatch.setattr(browser_login, 'stage_and_publish_pinned', fail)
+    code, events = harness.capture(output=output)
+    assert code == 1 and events[-1]['error'] == 'export_failed' and events[-2]['phase'] == 'cleanup'
+    assert not output.exists()
+    harness.assert_removed()
+
+
+@pytest.mark.parametrize('swap', ['target', 'parent'])
+def test_browser_capture_refuses_symlink_swapped_in_during_capture(harness, tmp_path, swap):
+    parent = tmp_path / 'output'
+    output = parent / 'state.json'
+    referent = tmp_path / 'other'
+    referent.mkdir()
+    original = referent / output.name
+    original.write_text('unchanged')
+    retired = tmp_path / 'retired'
+
+    def replace():
+        if swap == 'parent':
+            parent.rename(retired)
+            parent.symlink_to(referent, target_is_directory=True)
+        else:
+            output.symlink_to(original)
+
+    harness.after_stop = replace
+    code, events = harness.capture(output=output)
+    assert code == 1 and events[-1]['error'] == 'export_failed'
+    assert original.read_text() == 'unchanged' and not (retired / output.name).exists()
+    harness.assert_removed()
+
+
+def test_browser_capture_waits_for_final_state_even_when_snapshot_exists(harness, tmp_path):
+    harness.browser_task_state = 'running'
+    output = tmp_path / 'state.json'
+    code, events = harness.capture(output=output, timeout=.15)
+    assert code == 124 and events[-1]['error'] == 'timeout'
+    assert harness.storage_content and not output.exists()
+    assert not any(row.get('phase') == 'exporting' for row in events)
+    harness.assert_removed()
+
+
+def test_browser_capture_cancel_signal_stops_before_publication(harness, tmp_path):
+    output = tmp_path / 'state.json'
+    harness.after_stop = lambda: signal.raise_signal(signal.SIGTERM)
+    code, events = harness.capture(output=output)
+    assert code == 130 and events[-1]['error'] == 'cancelled'
+    assert not output.exists()
+    assert not any(row.get('phase') == 'exporting' for row in events)
+    harness.assert_removed()
 
 
 def test_transient_project_is_excluded_from_legacy_project_inventory():

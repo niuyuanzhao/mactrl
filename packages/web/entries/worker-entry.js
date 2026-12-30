@@ -23,6 +23,7 @@ export function pickNotificationClient(clients, { targetUrl, mainOnly = false } 
     const url = parseHttpUrl(client?.url);
     if (!target || !url || url.origin !== target.origin || typeof client.id !== 'string' || !client.id ||
         (client.type !== undefined && client.type !== 'window')) continue;
+    if (/^\/apps(?:\/|$)/.test(url.pathname)) continue;
     const kind = surface(url);
     if ((mainOnly && kind !== 'main') || (kind !== 'login' && url.pathname !== target.pathname)) continue;
     const rank = { main: 8, detached: 4, login: 1 }[kind] + (client.visibilityState === 'visible' ? 2 : 0);

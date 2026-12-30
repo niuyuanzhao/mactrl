@@ -21,8 +21,9 @@ from typing import Any
 from mpcore.http_guard import IngressPolicy
 from mpcore.process import ProcessResult, run_argv
 from mpworkspace.config import WorkspaceConfig
-from mpworkspace.proxy import default_subport_specs
+from mpworkspace.proxy.settings import all_subport_specs
 from mpworkspace.serve_map import resolve_tailscale_bin
+from mpworkspace.web_apps import WebAppsRegistry
 
 RunnerFn = Callable[[Sequence[str]], ProcessResult]
 _LOOKUP = object()
@@ -160,8 +161,13 @@ def _cached_tailnet_identity(
         return identity
 
 
+def cached_tailnet_identity() -> TailnetIdentity:
+    """Return the cached local identity, probing when its TTL or retry backoff expires."""
+    return _cached_tailnet_identity()
+
+
 def _cached_tailnet_name() -> str | None:
-    return _cached_tailnet_identity().dns_name
+    return cached_tailnet_identity().dns_name
 
 
 _DEFAULT_CACHED_NAME = _cached_tailnet_name
@@ -171,7 +177,9 @@ def public_ports(config: WorkspaceConfig) -> list[int]:
     """Main port plus every sub-port proxy port, as published by the serve map."""
     if config.public_port is None:
         return []
-    return [config.public_port, *(config.public_port + spec.port_offset for spec in default_subport_specs())]
+    registry = WebAppsRegistry(config.resolved_web_apps_path(), base_port=config.public_port)
+    specs = all_subport_specs(registry.to_subport_specs(config.public_port))
+    return [config.public_port, *(config.public_port + spec.port_offset for spec in specs)]
 
 
 def allowed_origins(

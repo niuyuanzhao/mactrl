@@ -1,6 +1,7 @@
 {
   "locale": "zh-Hans",
   "messages": {
+    "apps.workspace.description": "终端、文件、预览与控制面板",
     "web_bridges.account.ready": "账号可用",
     "web_bridges.account.initializing": "账号正在初始化",
     "web_bridges.account.cooldown": "账号正在冷却",

@@ -6,10 +6,10 @@ import asyncio
 from collections.abc import Sequence
 from importlib.metadata import PackageNotFoundError, version
 import logging
-
-from tornado import httputil, web
+from tornado import httputil, routing, web
 
 from mpcore.cache import WorkPool
+from mpcore.credentials import CredentialBroker
 from mpcore.http_guard import IngressPolicy, check_safe_next_url
 from mpworkspace.auth import SessionAuth, render_login_html
 from mpworkspace.bundles import BundleContext, OptionalBundle, validate_bundle_routes
@@ -18,9 +18,13 @@ from mpworkspace.file_routes import file_routes
 from mpworkspace.files import FileService
 from mpworkspace.handler_base import BaseHandler, json_route
 from mpworkspace.proxy import CodeOwnerService, SafeGZipContentEncoding
+from mpworkspace.proxy.app import create_proxy_http_client
 from mpworkspace.proxy.code_owner import cancel_owner_long_poll, serve_owner_long_poll
+from mpworkspace.proxy.handlers import WS_MAX_MESSAGE_BYTES, _AppHttpProxyHandler, _AppWsProxyHandler, _PathWsUpgradeMatcher
+from mpworkspace.proxy.settings import load_subport_settings
 from mpworkspace.reading import ReadingService
 from mpworkspace.reading_handlers import reading_http_routes
+from mpworkspace.serve_map import DEFAULT_SERVE_OFFSET
 from mpworkspace.site_routes import StaticAssets, site_routes
 from mpworkspace.terminal import TerminalService
 from mpworkspace.terminal_routes import terminal_routes
@@ -28,6 +32,7 @@ from mpworkspace.terminal_ws import TerminalSocketHandler
 from mpworkspace.tmux_ops import TmuxWorkspaceOps
 from mpworkspace.ui_prefs import UiPrefsConflictError, UiPrefsStore
 from mpworkspace.ui_text import ui_text
+from mpworkspace.web_apps import WebAppsRegistry
 
 _LOG = logging.getLogger(__name__)
 
@@ -188,6 +193,7 @@ def create_workspace_app(
     tmux_ops: TmuxWorkspaceOps | None = None,
     code_owner: CodeOwnerService | None = None,
     bundles: Sequence[OptionalBundle] = (),
+    serve_offset: int = DEFAULT_SERVE_OFFSET,
 ) -> web.Application:
     """Compose the core routes, mount any explicit opt-in bundles, and migrate state before serving."""
     try:
@@ -202,7 +208,10 @@ def create_workspace_app(
     )
     resolved_code_owner = code_owner if code_owner is not None else CodeOwnerService.for_config(config)
     ui_prefs_store = UiPrefsStore(config.resolved_ui_prefs_path())
-    routes: list[tuple] = [
+    web_apps = WebAppsRegistry(config.resolved_web_apps_path(), base_port=config.public_port, serve_offset=serve_offset)
+    routes: list[tuple | routing.Rule] = [
+        routing.Rule(_PathWsUpgradeMatcher(), _AppWsProxyHandler),
+        (r"/apps/([a-z0-9][a-z0-9_-]*)(?:/(.*))?", _AppHttpProxyHandler),
         (r"/login/?", _LoginHandler),
         (r"/logout/?", _LogoutHandler),
         (r"/api/capabilities/?", _CapabilitiesHandler),
@@ -217,6 +226,8 @@ def create_workspace_app(
     claimed_patterns: set[str] = set()
     context = BundleContext(config=config, base_handler=BaseHandler)
     try:
+        web_apps.reload_if_changed()
+        proxy_settings = load_subport_settings(config)
         for bundle in bundles:
             if not isinstance(bundle, OptionalBundle):
                 raise TypeError("Each optional bundle must satisfy the OptionalBundle protocol.")
@@ -238,6 +249,10 @@ def create_workspace_app(
             workspace_config=config,
             workspace_ingress=IngressPolicy(allowed_origins=config.allowed_origins, allow_cross_site_navigation=True),
             workspace_auth=SessionAuth(config),
+            workspace_web_apps=web_apps,
+            workspace_app_proxy_settings=proxy_settings,
+            workspace_app_broker=CredentialBroker(),
+            websocket_max_message_size=WS_MAX_MESSAGE_BYTES,
             workspace_terminal=resolved_terminal,
             workspace_reading=reading_service if reading_service is not None else ReadingService(config),
             workspace_files=file_service if file_service is not None else _file_service(config, bundles),
@@ -261,6 +276,7 @@ def create_workspace_app(
         elif callable(add_listener) and callable(notify):
             bg_pool = app.settings["workspace_bg_pool"]
             add_listener(lambda: asyncio.create_task(bg_pool.submit(notify, timeout=5.0)))
+        app.settings["workspace_app_proxy_client"] = create_proxy_http_client(proxy_settings, stateless=True)
         return app
     except BaseException:
         if static_reader is not None:

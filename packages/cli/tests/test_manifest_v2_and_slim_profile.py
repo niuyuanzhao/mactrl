@@ -475,6 +475,9 @@ def test_real_slimmed_workstation_yaml_resolves_all_plugin_services_and_56_phase
     }
     resolved_labels = {svc.label for svc in profile.services}
     assert resolved_labels == expected_labels | raw_service_labels
+    workspace = next(svc for svc in profile.services if svc.label == "org.macos-platform.workspace")
+    web_apps_flag, = (arg for arg in workspace.program_arguments if arg.startswith("--web-apps-file="))
+    assert Path(web_apps_flag.split("=", 1)[1]) == ws_path.parent / ".." / "host" / "web-apps.yaml"
     assert profile.service_modules["org.macos-platform.cpa-overrides"] == "gateway-cutover"
     assert profile.service_modules["org.macos-platform.rime-rerank"] == "rime"
 

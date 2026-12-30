@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 import logging
 from typing import Any
 
@@ -36,6 +37,16 @@ from mpworkspace.proxy.settings import (
 
 CONNECT_TIMEOUT_S = 5.0
 _LOG = logging.getLogger(__name__)
+
+
+def create_proxy_http_client(settings: SubPortSettings, *, stateless: bool) -> httpx.AsyncClient:
+    """Build a proxy connection pool, optionally refusing all upstream cookie storage."""
+    cookie_jar = CookieJar(policy=DefaultCookiePolicy(allowed_domains=())) if stateless else None
+    timeout_s = settings.request_timeout_s
+    return httpx.AsyncClient(
+        follow_redirects=False, trust_env=False, cookies=cookie_jar,
+        timeout=httpx.Timeout(connect=CONNECT_TIMEOUT_S, read=timeout_s, write=timeout_s, pool=CONNECT_TIMEOUT_S),
+    )
 
 
 def _password_source(password_ref: SecretRef | None) -> str:
@@ -80,13 +91,12 @@ def create_subport_proxy_app(
         for warning in missing_secret_warnings(spec, active_settings, broker):
             _LOG.warning("sub-port proxy %s: %s", spec.name, warning)
     owns_client = http_client is None
-    timeout_s = active_settings.request_timeout_s
-    client = (
-        http_client
-        if http_client is not None
-        else httpx.AsyncClient(follow_redirects=False, trust_env=False, timeout=httpx.Timeout(
-            connect=CONNECT_TIMEOUT_S, read=timeout_s, write=timeout_s, pool=CONNECT_TIMEOUT_S))
+    client = http_client if http_client is not None else create_proxy_http_client(
+        active_settings, stateless=spec.loopback_only,
     )
+    if spec.loopback_only and http_client is not None:
+        # Preserve injected transports without accepting or replaying cookies from their prior use.
+        client.cookies = CookieJar(policy=DefaultCookiePolicy(allowed_domains=()))
     active_code_owner = code_owner
     if spec.name == "code" and active_code_owner is None:
         active_code_owner = CodeOwnerService.for_config(config)

@@ -10,7 +10,7 @@ from typing import Any
 
 from packaging.version import InvalidVersion, Version
 
-from mpcli.machine import MachineContext, machine_context
+from mpcli.machine import MachineContext, machine_context, offline_requested
 from mpcli.manifest import active_packages, inspect_managed_packages
 from mpcli.phases import PhaseResult
 from mpcli.runner import Runner, checked_run, describe_failure, succeeded
@@ -91,8 +91,9 @@ def _node_binary(ctx: MachineContext, fnm: str, version: str) -> Path:
 
 
 def sync_npm_globals(ctx: MachineContext, declared: Sequence[str], actions: list[str],
-                     warnings: list[str], *, previously_owned: Sequence[str] = ()) -> None:
-    """Install missing, prune undeclared (protecting unmanaged globals on empty declaration), upgrade outdated."""
+                     warnings: list[str], *, previously_owned: Sequence[str] = ()) -> bool:
+    """Reconcile npm globals; return False if a nonfatal npm operation failed."""
+    complete = True
     npm = str(ctx.local_bin / "npm")
     prefix = ["--prefix", str(ctx.npm_prefix)]
     selected = sorted(set(declared))
@@ -116,18 +117,25 @@ def sync_npm_globals(ctx: MachineContext, declared: Sequence[str], actions: list
         if not ctx.dry_run:
             result = ctx.runner([npm, *prefix, "uninstall", "-g", name], env=_env(ctx), capture=True, timeout=600)
             if not succeeded(result):
+                complete = False
                 warnings.append(f"npm uninstall {name} failed: {describe_failure(result)}")
     if ctx.dry_run:
-        return
-    # `npm outdated` exits 1 when something is outdated; only its output matters.
+        return complete
+    # `npm outdated` exits 1 with rows when something is outdated; other failures are not a complete sync.
     outdated = ctx.runner([npm, *prefix, "outdated", "-g", "--parseable"], env=_env(ctx), capture=True, timeout=600)
-    for package, current, latest in parse_npm_outdated(outdated.stdout.decode("utf-8", errors="replace")):
+    rows = parse_npm_outdated(outdated.stdout.decode("utf-8", errors="replace"))
+    if outdated.timed_out or (outdated.returncode != 0 and not (outdated.returncode == 1 and rows)):
+        warnings.append(f"npm outdated failed: {describe_failure(outdated)}")
+        return False
+    for package, current, latest in rows:
         if package not in selected or current == latest:
             continue
         actions.append(f"npm upgrade {package} {current} -> {latest}")
         result = ctx.runner([npm, *prefix, "install", "-g", f"{package}@latest"], env=_env(ctx), capture=False)
         if not succeeded(result):
+            complete = False
             warnings.append(f"{package} upgrade failed; keeping {current}.")
+    return complete
 
 
 def _previously_owned_npm(profile: Any) -> list[str]:
@@ -146,8 +154,22 @@ def _previously_owned_npm(profile: Any) -> list[str]:
     return owned
 
 
-def run_phase(profile: Any, *, dry_run: bool, runner: Runner | None = None) -> PhaseResult:
-    """fnm latest LTS, node/npm/npx links, prune other versions, then npm globals."""
+def _clean_npm_cache(ctx: MachineContext, node: Path, actions: list[str], warnings: list[str]) -> None:
+    if not os.access(node.with_name("npm"), os.X_OK):
+        warnings.append("could not clean npm cache: managed Node installation has no npm executable")
+        return
+    try:
+        _run(ctx, [str(ctx.local_bin / "npm"), "--prefix", str(ctx.npm_prefix), "cache", "clean", "--force"],
+             capture=True)
+    except (OSError, RuntimeError) as exc:
+        warnings.append(f"could not clean npm cache: {exc}")
+    else:
+        actions.append("cleaned npm cache")
+
+
+def run_phase(profile: Any, *, dry_run: bool, runner: Runner | None = None,
+              offline: bool | None = None) -> PhaseResult:
+    """Sync fnm LTS and npm globals, then discard the npm download cache when online."""
     from mpcli.plugins import clear_pending_pruned_ownership, resolve_profile_plugins
 
     ctx = machine_context(profile, runner=runner, dry_run=dry_run)
@@ -177,19 +199,23 @@ def run_phase(profile: Any, *, dry_run: bool, runner: Runner | None = None) -> P
         for name in ("node", "npm", "npx"):
             if os.access(node.parent / name, os.X_OK) and replace_symlink(node.parent / name, ctx.local_bin / name):
                 actions.append(f"link {name} -> {node.parent / name}")
+        complete = succeeded(default)
         for version in versions:
             if version == lts:
                 continue
             actions.append(f"fnm uninstall {version}")
             result = ctx.runner([fnm, "uninstall", version], env=_env(ctx), capture=True, timeout=300)
             if not succeeded(result):
+                complete = False
                 warnings.append(f"fnm uninstall {version} failed: {describe_failure(result)}")
-        sync_npm_globals(
+        globals_synced = sync_npm_globals(
             ctx, active_packages(profile, "npm", resolved=resolved_plugins), actions, warnings, previously_owned=prior_npm
         )
         if not dry_run and getattr(profile, "state_dir", None):
             active_names = [p.name for p in resolved_plugins.plugins if p.active]
             clear_pending_pruned_ownership(Path(str(profile.state_dir)).expanduser(), "npm", active_plugins=active_names)
+        if complete and globals_synced and not offline_requested(profile, offline):
+            _clean_npm_cache(ctx, node, actions, warnings)
     except (ToolchainError, OSError, RuntimeError) as exc:
         return PhaseResult(name="node", status="failed", message=str(exc), actions=tuple(actions),
                            warnings=tuple(warnings), exit_code=1)

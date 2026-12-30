@@ -9,6 +9,7 @@ import io
 import os
 import sqlite3
 import stat
+import sys
 import threading
 import time
 from pathlib import Path
@@ -51,6 +52,167 @@ class _SampleConfig(BaseModel):
 # ---------------------------------------------------------------------------
 # mpcore.fs
 # ---------------------------------------------------------------------------
+
+
+def test_clone_file_atomic_streams_from_offset_zero_and_syncs_in_order(tmp_path, monkeypatch):
+    source, target = tmp_path / "source", tmp_path / "target"
+    payload = b"new bytes" * 140_000
+    source.write_bytes(payload)
+    target.write_bytes(b"old bytes")
+    monkeypatch.setattr(fs, "_try_clone_fd", lambda *_: False)
+    real_sync, real_replace = os.fsync, os.replace
+    actions = []
+
+    def sync(fd):
+        info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode):
+            assert target.read_bytes() == payload
+            actions.append("directory fsync")
+        else:
+            assert stat.S_IMODE(info.st_mode) == 0o700 and target.read_bytes() == b"old bytes"
+            actions.append("file fsync")
+        real_sync(fd)
+
+    def replace(*args, **kwargs):
+        actions.append("replace")
+        real_replace(*args, **kwargs)
+
+    monkeypatch.setattr(fs.os, "fsync", sync)
+    monkeypatch.setattr(fs.os, "replace", replace)
+    fd = os.open(source, os.O_RDONLY)
+    try:
+        os.lseek(fd, 11, os.SEEK_SET)
+        assert fs.clone_file_atomic(fd, target, file_mode=0o700, expected_digest=sha256_hex(payload)) == "copied"
+        assert os.lseek(fd, 0, os.SEEK_CUR) == 11
+    finally:
+        os.close(fd)
+    assert actions == ["file fsync", "replace", "directory fsync"]
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["source", "target"]
+
+
+@pytest.mark.parametrize("error", [errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EIO])
+def test_clone_file_atomic_falls_back_only_for_unsupported_errors(tmp_path, monkeypatch, error):
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.write_bytes(b"payload")
+    target.write_bytes(b"previous")
+    calls = []
+
+    def clone(source_fd, parent_fd, name, flags):
+        calls.append((os.fstat(source_fd).st_ino, os.fstat(parent_fd).st_ino, name, flags))
+        fs.ctypes.set_errno(error)
+        return -1
+
+    monkeypatch.setattr(fs.sys, "platform", "darwin")
+    monkeypatch.setattr(fs.ctypes, "CDLL", lambda *args, **kwargs: SimpleNamespace(fclonefileat=clone))
+    if error == errno.EIO:
+        with pytest.raises(OSError) as caught:
+            fs.clone_file_atomic(source, target, file_mode=0o644)
+        assert caught.value.errno == error and target.read_bytes() == b"previous"
+    else:
+        before = target.stat()
+        assert fs.clone_file_atomic(source, target, file_mode=0o644, clone_only=True) == "unsupported"
+        assert target.read_bytes() == b"previous" and target.stat().st_ino == before.st_ino
+        assert fs.clone_file_atomic(source, target, file_mode=0o644) == "copied"
+        assert target.read_bytes() == b"payload"
+    assert all(call[:2] == (source.stat().st_ino, tmp_path.stat().st_ino) and call[3] == 3 for call in calls)
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+@pytest.mark.parametrize("failure", ["digest", "replace"])
+def test_clone_file_atomic_cleans_failed_staging_without_replacing_target(tmp_path, monkeypatch, failure):
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.write_bytes(b"new")
+    target.write_bytes(b"old")
+    monkeypatch.setattr(fs, "_try_clone_fd", lambda *_: False)
+    if failure == "digest":
+        with pytest.raises(DigestMismatchError) as caught:
+            fs.clone_file_atomic(source, target, file_mode=0o644, expected_digest=sha256_hex(b"different"))
+        assert caught.value.actual_digest == sha256_hex(b"new")
+    else:
+        def replace(*args, **kwargs):
+            raise OSError(errno.EIO, "simulated replace failure")
+
+        monkeypatch.setattr(fs.os, "replace", replace)
+        with pytest.raises(OSError, match="simulated replace failure"):
+            fs.clone_file_atomic(source, target, file_mode=0o644)
+    assert target.read_bytes() == b"old"
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_clone_file_atomic_refuses_to_replace_a_changed_target(tmp_path, monkeypatch):
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.write_bytes(b"new")
+    target.write_bytes(b"previous")
+    expected = target.lstat()
+    monkeypatch.setattr(fs, "_try_clone_fd", lambda *_: False)
+    real_sync = os.fsync
+
+    def change_target_during_sync(fd):
+        real_sync(fd)
+        target.write_bytes(b"concurrent change")
+
+    monkeypatch.setattr(fs.os, "fsync", change_target_during_sync)
+    with pytest.raises(OSError, match="target changed before publication") as caught:
+        fs.clone_file_atomic(source, target, file_mode=0o644, expected_target=expected)
+    assert caught.value.errno == errno.EBUSY
+    assert target.read_bytes() == b"concurrent change"
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_clone_file_atomic_rejects_symlink_sources_and_destination_parents(tmp_path):
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.write_bytes(b"payload")
+    alias = tmp_path / "alias"
+    alias.symlink_to(source)
+    with pytest.raises(OSError):
+        fs.clone_file_atomic(alias, target, file_mode=0o644)
+    alias.unlink()
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(OSError):
+        fs.clone_file_atomic(source, alias / "target", file_mode=0o644)
+    assert not target.exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="requires APFS clone tracking")
+def test_clone_file_atomic_does_not_inherit_immutable_flags(tmp_path):
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.write_bytes(b"immutable source")
+    if fs.apfs_clone_id(source) is None:
+        pytest.skip("temporary filesystem does not expose APFS clone IDs")
+    source.chmod(0o400)
+    os.chflags(source, stat.UF_IMMUTABLE)
+    try:
+        assert fs.clone_file_atomic(source, target, file_mode=0o700, clone_only=True) == "unsupported"
+        assert not target.exists()
+        assert fs.clone_file_atomic(source, target, file_mode=0o700) == "copied"
+        assert target.read_bytes() == b"immutable source"
+        assert not target.stat().st_flags & stat.UF_IMMUTABLE
+        assert stat.S_IMODE(target.stat().st_mode) == 0o700
+        assert source.stat().st_flags & stat.UF_IMMUTABLE
+        assert stat.S_IMODE(source.stat().st_mode) == 0o400
+        assert not list(tmp_path.glob("*.tmp"))
+    finally:
+        os.chflags(source, 0)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="requires APFS clone tracking")
+def test_clone_file_atomic_shares_real_apfs_extents_with_independent_inode(tmp_path):
+    source, target, duplicate = (tmp_path / name for name in ("source", "target", "duplicate"))
+    payload = os.urandom(2 * 1024 * 1024)
+    source.write_bytes(payload)
+    duplicate.write_bytes(payload)
+    source_id = fs.apfs_clone_id(source)
+    if source_id is None:
+        pytest.skip("temporary filesystem does not expose APFS clone IDs")
+    assert fs.apfs_clone_id(duplicate) != source_id
+    assert fs.clone_file_atomic(source, target, file_mode=0o640, expected_digest=sha256_hex(payload)) == "cloned"
+    assert fs.apfs_clone_id(target) == source_id
+    assert target.stat().st_ino != source.stat().st_ino and target.read_bytes() == payload
+    with target.open("r+b") as out:
+        out.write(bytes([payload[0] ^ 0xFF]))
+        out.flush()
+        os.fsync(out.fileno())
+    assert source.read_bytes() == payload and fs.apfs_clone_id(target) != source_id
 
 
 def test_resolve_within_root_positive_and_negative_controls(tmp_path: Path) -> None:

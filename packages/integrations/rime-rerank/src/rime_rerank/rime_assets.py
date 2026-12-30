@@ -1,9 +1,9 @@
-"""Upstream Rime asset cache, allowlisted extraction, overlay composition, and staged promotion.
+"""Upstream Rime asset downloads, allowlisted extraction, overlay composition, and staged promotion.
 
-Layout under ``asset_root``: ``cache/`` (downloads plus ``.meta/<name>.json`` records),
-``staging/`` (scratch extraction and audit lists), ``vendor/<name>`` with one
-``<name>.previous``. The composed Rime tree lives at ``source_dir``; a candidate is built
-beside it, verified, and only then rotated into place.
+Layout under ``asset_root``: ``cache/.meta/<name>.json`` (validator records; downloaded archives are
+removed after promotion and the grammar is updated directly in ``rime_dir``), ``staging/`` (scratch
+extraction and audit lists), ``vendor/<name>`` with one ``<name>.previous``. The composed Rime tree
+lives at ``source_dir``; a candidate is built beside it, verified, and only then rotated into place.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -67,27 +68,31 @@ class StepLog:
 
 @dataclass(frozen=True)
 class CacheRecord:
-    """Validators recorded with a cached download; the ETag is valid only for ``sha256`` bytes."""
+    """Validators recorded with a download; validators hold only for matching target/vendor digests."""
 
     etag: str | None = None
     sha256: str | None = None
     commit: str | None = None
+    vendor_sha256: str | None = None
 
 
 @dataclass(frozen=True)
 class FetchOutcome:
-    """Whether the cached bytes changed, why, and their verified digest."""
+    """Whether the target bytes changed, why, their verified digest, and validator record."""
 
     changed: bool
     reason: str
     sha256: str | None = None
+    record: CacheRecord | None = None
 
 
 class AssetFetcher:
-    """Conditional downloads into ``cache_dir``: commit gate first, then ETag revalidation.
+    """Conditional downloads with commit gate first, then ETag revalidation.
 
-    Cached bytes are trusted only while they hash to the recorded digest (and to the declared
-    pin, when one exists); otherwise they are fetched again without validators.
+    Validator metadata is stored under ``cache_dir/.meta/``. Targets are updated directly in
+    ``target_dir`` (default ``cache_dir``), and validators are trusted only when the target matches
+    its recorded digest (and declared pin) or when the caller confirms the derived tree is intact
+    and no corrupt download remains on disk.
     """
 
     def __init__(
@@ -110,62 +115,85 @@ class AssetFetcher:
             return CacheRecord()
         if not isinstance(data, dict):
             return CacheRecord()
-        values = {key: data.get(key) if isinstance(data.get(key), str) else None for key in ("etag", "sha256", "commit")}
+        values = {
+            key: data.get(key) if isinstance(data.get(key), str) else None
+            for key in ("etag", "sha256", "commit", "vendor_sha256")
+        }
         return CacheRecord(**values)
 
-    def _save(self, name: str, record: CacheRecord) -> None:
+    def save_record(self, name: str, record: CacheRecord) -> None:
+        """Atomically persist one validator record under ``cache_dir/.meta``."""
         path = self._meta_path(name)
         path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"etag": record.etag, "sha256": record.sha256, "commit": record.commit}
+        payload: dict[str, str | None] = {"etag": record.etag, "sha256": record.sha256, "commit": record.commit}
+        if record.vendor_sha256 is not None:
+            payload["vendor_sha256"] = record.vendor_sha256
         write_file_locked(path, (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8"), file_mode=0o644)
 
-    def cached_digest(self, source: GrammarSource | FrameworkSource | DictionarySource) -> str | None:
-        """Digest of the cached file when it matches the record and the pin, else None."""
+    def cached_digest(
+        self, source: GrammarSource | FrameworkSource | DictionarySource, *,
+        target_dir: Path | None = None, target_name: str | None = None,
+    ) -> str | None:
+        """Digest of the target file when it matches the record and the pin, else None."""
         record = self.record(source.cache_name)
-        digest = pinned_sha256(self._cache / source.cache_name)
+        digest = pinned_sha256((target_dir or self._cache) / (target_name or source.cache_name))
         if digest is None or digest != record.sha256 or (source.sha256 is not None and digest != source.sha256):
             return None
         return digest
 
     def fetch(
         self, source: GrammarSource | FrameworkSource | DictionarySource, label: str, log: StepLog, *, dry_run: bool,
+        target_dir: Path | None = None, target_name: str | None = None,
+        derived_ready: bool = False, commit_record: bool = True,
     ) -> FetchOutcome:
-        """Bring the cache up to date; raise RimeAssetError when no verified bytes are available."""
+        """Bring the target up to date; raise RimeAssetError when no verified bytes are available."""
+        dest_dir = Path(target_dir) if target_dir is not None else self._cache
+        dest_name = target_name or source.cache_name
+        dest_path = dest_dir / dest_name
         record = self.record(source.cache_name)
-        cached = self.cached_digest(source)
+        cached = self.cached_digest(source, target_dir=dest_dir, target_name=dest_name)
+        pin_ok = record.sha256 is not None and (source.sha256 is None or record.sha256 == source.sha256)
+        dest_absent = not dest_path.is_symlink() and not dest_path.exists()
+        revalidate_absent = cached is None and derived_ready and pin_ok and dest_absent
+        trusted = cached if cached is not None else (record.sha256 if revalidate_absent else None)
         github = getattr(source, "github", None)
         if dry_run:
-            validator = f" (If-None-Match {record.etag})" if cached and record.etag else ""
+            validator = f" (If-None-Match {record.etag})" if trusted and record.etag else ""
             log.act(f"{label}: fetch {source.url}{validator}", changed=False)
-            return FetchOutcome(False, "planned", cached)
-        self._cache.mkdir(parents=True, exist_ok=True)
+            return FetchOutcome(False, "planned", trusted, record if trusted is not None else None)
+        dest_dir.mkdir(parents=True, exist_ok=True)
         remote: str | None = None
         if github is not None:
             remote = github_commit_sha(github.repo, github.branch, transport=self._transport,
                                        resolver=self._resolver, timeout=min(self._timeout, 15.0))
             if remote is None:
                 log.warnings.append(f"{label}: upstream commit unavailable; using ETag revalidation")
-            elif cached is not None and remote == record.commit:
+            elif trusted is not None and remote == record.commit:
                 log.act(f"{label}: upstream unchanged (commit {remote[:7]}), download skipped", changed=False)
-                return FetchOutcome(False, "commit_unchanged", cached)
+                return FetchOutcome(False, "commit_unchanged", trusted, record)
         updater = ConditionalAssetUpdater(
-            self._cache, transport=self._transport, resolver=self._resolver, max_bytes=source.max_bytes,
+            dest_dir, transport=self._transport, resolver=self._resolver, max_bytes=source.max_bytes,
             max_redirects=5, timeout=self._timeout,
         )
         result = updater.update(
-            source.cache_name, source.url, expected_sha256=source.sha256,
-            etag=record.etag if cached is not None else None, etag_sha256=record.sha256,
+            dest_name, source.url, expected_sha256=source.sha256,
+            etag=record.etag if trusted is not None else None, etag_sha256=record.sha256,
+            revalidate_absent=revalidate_absent,
         )
         if result.status == "not_modified":
-            self._save(source.cache_name, CacheRecord(result.etag, result.sha256, remote or record.commit))
+            updated_record = CacheRecord(result.etag, result.sha256, remote or record.commit)
+            if commit_record:
+                self.save_record(source.cache_name, updated_record)
             log.act(f"{label}: upstream unchanged (HTTP 304), download skipped", changed=False)
-            return FetchOutcome(False, "not_modified", result.sha256)
+            return FetchOutcome(False, "not_modified", result.sha256, updated_record)
         if result.status != "updated":
             raise RimeAssetError(f"{label}: download rejected ({result.reason}) from {source.url}")
         # The commit is recorded only with bytes that were actually downloaded and verified.
-        self._save(source.cache_name, CacheRecord(result.etag, result.sha256, remote))
-        log.act(f"{label}: downloaded {source.cache_name} (sha256 {result.sha256[:12]})")
-        return FetchOutcome(True, "downloaded", result.sha256)
+        updated_record = CacheRecord(result.etag, result.sha256, remote)
+        if commit_record:
+            self.save_record(source.cache_name, updated_record)
+        log.act(f"{label}: downloaded {dest_name} (sha256 {result.sha256[:12]})")
+        return FetchOutcome(True, "downloaded", result.sha256, updated_record)
 
 
 def _member_parts(name: str) -> tuple[str, ...]:
@@ -315,6 +343,23 @@ def check_invariants(root: Path, invariants: Iterable[Invariant]) -> list[str]:
     return failures
 
 
+def _vendor_tree_digest(root: Path) -> str | None:
+    """Deterministic SHA-256 over all regular files in a real vendor directory, else None."""
+    if root.is_symlink() or not root.is_dir():
+        return None
+    hasher = hashlib.sha256()
+    count = 0
+    for path in _regular_files(root):
+        rel = path.relative_to(root).as_posix().encode("utf-8")
+        info = os.lstat(path)
+        hasher.update(rel + b"\0" + str(info.st_size).encode("ascii") + b"\0")
+        with path.open("rb") as handle:
+            while chunk := handle.read(_COPY_CHUNK):
+                hasher.update(chunk)
+        count += 1
+    return hasher.hexdigest() if count else None
+
+
 def _tree_signature(root: Path) -> dict[str, tuple[int, int]]:
     if not root.is_dir():
         return {}
@@ -381,37 +426,60 @@ class RimeAssets:
         self._overlays = [packaged_overlay, *(Path(p) for p in settings.overlay_dirs)]
         self._promotion_factory = promotion_factory
 
+    def _remove_cached_download(self, cache_name: str) -> bool:
+        removed = _remove_path_safe(self.cache_dir / cache_name)
+        _remove_path_safe(self.cache_dir / f".{cache_name}.lock")
+        return removed
+
     def _stage_archive(
         self, source: FrameworkSource | DictionarySource, label: str, log: StepLog, *, fetch: bool, dry_run: bool,
-    ) -> Path | None:
-        """Return a freshly extracted root to promote, or None to reuse the current vendor copy."""
+    ) -> tuple[Path | None, CacheRecord | None]:
+        """Return ``(extracted_root, pending_record)`` to promote, or ``(None, None)`` to reuse vendor."""
         vendor = self.vendor_dir / source.vendor
+        vendor_digest = _vendor_tree_digest(vendor)
         if not fetch:
-            if not vendor.is_dir():
+            if vendor_digest is None:
                 raise RimeAssetError(f"{label}: vendor copy {vendor} is missing; run a full update first")
-            return None
-        outcome = self.fetcher.fetch(source, label, log, dry_run=dry_run)
+            return None, None
+        record = self.fetcher.record(source.cache_name)
+        vendor_ready = vendor_digest is not None and (
+            record.vendor_sha256 is None or record.vendor_sha256 == vendor_digest
+        )
+        outcome = self.fetcher.fetch(
+            source, label, log, dry_run=dry_run, derived_ready=vendor_ready, commit_record=False,
+        )
         if dry_run:
             log.act(f"{label}: extract allowlisted files and compose if upstream changed", changed=False)
-            return None
-        if not outcome.changed and vendor.is_dir():
+            return None, None
+        if not outcome.changed and vendor_ready:
+            if outcome.record is not None and (outcome.reason == "not_modified" or record.vendor_sha256 is None):
+                self.fetcher.save_record(
+                    source.cache_name,
+                    CacheRecord(outcome.record.etag, outcome.record.sha256, outcome.record.commit, vendor_digest),
+                )
+            self._remove_cached_download(source.cache_name)
             log.act(f"{label}: reusing vendor copy, extraction and rotation skipped", changed=False)
-            return None
-        root = extract_allowlisted(self.cache_dir / source.cache_name, source.allowlist,
-                                   self.staging_dir / f"{source.vendor}.extract", self.staging_dir / source.vendor)
+            return None, None
+        try:
+            root = extract_allowlisted(self.cache_dir / source.cache_name, source.allowlist,
+                                       self.staging_dir / f"{source.vendor}.extract", self.staging_dir / source.vendor)
+        finally:
+            self._remove_cached_download(source.cache_name)
         log.act(f"{label}: extracted allowlisted files into staging")
-        return root
+        return root, outcome.record
 
     def update_sources(self, log: StepLog, *, dry_run: bool, fetch_framework: bool = True,
                        fetch_dictionaries: bool = True) -> None:
         """Fetch, extract, compose, verify, and promote; any failure leaves vendors and source intact."""
         settings = self.settings
-        framework_new = self._stage_archive(settings.framework, "framework", log,
-                                            fetch=fetch_framework, dry_run=dry_run)
-        dictionary_new = None
+        framework_new, framework_record = self._stage_archive(
+            settings.framework, "framework", log, fetch=fetch_framework, dry_run=dry_run,
+        )
+        dictionary_new, dictionary_record = None, None
         if settings.dictionaries is not None:
-            dictionary_new = self._stage_archive(settings.dictionaries, "dictionaries", log,
-                                                 fetch=fetch_dictionaries, dry_run=dry_run)
+            dictionary_new, dictionary_record = self._stage_archive(
+                settings.dictionaries, "dictionaries", log, fetch=fetch_dictionaries, dry_run=dry_run,
+            )
         else:
             log.act("dictionaries: no overlay declared; framework tables are used as shipped", changed=False)
         if dry_run:
@@ -445,8 +513,20 @@ class RimeAssets:
         finally:
             _remove_path_safe(candidate)
         if framework_new is not None:
+            if framework_record is not None:
+                vendor_digest = _vendor_tree_digest(self.vendor_dir / settings.framework.vendor)
+                self.fetcher.save_record(
+                    settings.framework.cache_name,
+                    CacheRecord(framework_record.etag, framework_record.sha256, framework_record.commit, vendor_digest),
+                )
             log.act(f"framework: vendor rotated ({settings.framework.vendor}.previous kept)")
         if dictionary_new is not None and settings.dictionaries is not None:
+            if dictionary_record is not None:
+                vendor_digest = _vendor_tree_digest(self.vendor_dir / settings.dictionaries.vendor)
+                self.fetcher.save_record(
+                    settings.dictionaries.cache_name,
+                    CacheRecord(dictionary_record.etag, dictionary_record.sha256, dictionary_record.commit, vendor_digest),
+                )
             log.act(f"dictionaries: vendor rotated ({settings.dictionaries.vendor}.previous kept)")
         if source_changed:
             log.act(f"source tree updated: {self.source_dir}")
@@ -454,32 +534,25 @@ class RimeAssets:
             log.act("source tree unchanged", changed=False)
 
     def update_grammar(self, log: StepLog, *, dry_run: bool) -> None:
-        """Fetch the grammar and install it into the Rime directory when new or missing there."""
+        """Revalidate or download the grammar directly into ``rime_dir`` without keeping a cache copy."""
         grammar = self.settings.grammar
         if grammar is None:
             return
         target = Path(self.settings.rime_dir) / grammar.install_name
-        outcome = self.fetcher.fetch(grammar, "grammar", log, dry_run=dry_run)
+        outcome = self.fetcher.fetch(
+            grammar, "grammar", log, dry_run=dry_run, target_dir=target.parent, target_name=target.name,
+        )
         if dry_run:
             log.act(f"grammar: install into {target} if changed", changed=False)
             return
-        if not outcome.changed and pinned_sha256(target) == outcome.sha256:
+        self._remove_cached_download(grammar.cache_name)
+        if outcome.changed:
+            log.act(f"grammar: installed {target}")
+        else:
             log.act(f"grammar: current and installed ({target})", changed=False)
-            return
-        target.parent.mkdir(parents=True, exist_ok=True)
-        staged = target.with_name(f".{target.name}.{token_hex(8)}.tmp")
-        try:
-            shutil.copyfile(self.cache_dir / grammar.cache_name, staged, follow_symlinks=False)
-            if pinned_sha256(staged) != outcome.sha256:
-                raise RimeAssetError("grammar: installed copy does not match the verified cache digest")
-            os.replace(staged, target)
-        finally:
-            if staged.exists():
-                staged.unlink()
-        log.act(f"grammar: installed {target}")
 
     def housekeep(self, log: StepLog, *, dry_run: bool) -> None:
-        """Remove extraction and smoke scratch; the download cache is kept (it backs the validators)."""
+        """Remove staging scratch and any leftover cached downloads; keep ``.meta`` validator records."""
         names = [f"{source.vendor}.extract" for source in (self.settings.framework, self.settings.dictionaries)
                  if source is not None] + ["rime-build-smoke"]
         removed = [
@@ -492,3 +565,15 @@ class RimeAssets:
                 _remove_path_safe(self.staging_dir / name)
         log.act(f"housekeep: removed staging scratch {', '.join(removed)}" if removed
                 else "housekeep: no staging scratch", changed=False)
+        downloads = [
+            source.cache_name
+            for source in (self.settings.framework, self.settings.dictionaries, self.settings.grammar)
+            if source is not None and ((self.cache_dir / source.cache_name).is_symlink()
+                                       or (self.cache_dir / source.cache_name).exists())
+        ]
+        if not dry_run:
+            for source in (self.settings.framework, self.settings.dictionaries, self.settings.grammar):
+                if source is not None:
+                    self._remove_cached_download(source.cache_name)
+        if downloads:
+            log.act(f"housekeep: removed cached downloads {', '.join(downloads)}", changed=not dry_run)

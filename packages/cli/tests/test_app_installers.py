@@ -338,6 +338,128 @@ def test_pake_dry_run_does_not_touch_failed_staging(tmp_path, monkeypatch):
     assert not (home / "Applications").exists() and not (tmp_path / "state").exists()
 
 
+def _managed_pake(home: Path) -> tuple[Path, Path]:
+    prefix = home / ".local/share/node/npm-global"
+    package = prefix / "lib/node_modules/pake-cli"
+    (package / "bin").mkdir(parents=True)
+    cli = package / "bin/pake.js"
+    cli.touch()
+    (prefix / "bin").mkdir()
+    link = prefix / "bin/pake"
+    link.symlink_to(cli)
+    return link, package / "src-tauri/target"
+
+
+def _pake_fingerprint(directory: Path, compiler: int, name: str = "lib-demo.json", *, stamp: int = 1) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    data = directory / name
+    data.write_text(json.dumps({"rustc": compiler}))
+    os.utime(data, (stamp, stamp))
+    return data
+
+
+@pytest.mark.parametrize("mode", ["dry-run", "no-build", "failed-build", "successful-build"])
+def test_pake_phase_prunes_only_proven_stale_cache(tmp_path, monkeypatch, mode):
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    cli, target = _managed_pake(home)
+    monkeypatch.setattr("mpcli.toolchains.find_tool", lambda ctx, name, *extra: str(cli))
+    packages = tmp_path / "packages"
+    packages.mkdir()
+    (packages / "pake-apps.toml").write_text('[[apps]]\nname = "Docs App"\nurl = "https://example.test/"\n')
+    cache = tmp_path / "cache"
+    state = tmp_path / "state"
+    profile = PlatformProfile(state_dir=str(state), cache_dir=str(cache), machine={"packages_dir": str(packages)})
+    work = cache / "machine/pake-build"
+    staged = _make_app(work / "Retired/Retired.app")
+    active_work = _make_app(work / "Docs App/Docs App.app")
+    installed = _make_app(home / "Applications/Retired.app")
+    release = target / "aarch64-apple-darwin/release"
+    host = target / "release"
+    stale = _pake_fingerprint(release / "build/demo/1111111111111111/fingerprint", 10).parents[1]
+    active = _pake_fingerprint(release / "build/demo/2222222222222222/fingerprint", 20).parents[1]
+    same_compiler = _pake_fingerprint(release / "build/demo/3333333333333333/fingerprint", 20).parents[1]
+    unknown = release / "build/demo/4444444444444444/fingerprint"
+    unknown.mkdir(parents=True)
+    (unknown / "lib-demo.json").write_text("malformed")
+    stale_flat = _pake_fingerprint(host / ".fingerprint/demo-5555555555555555", 10).parent
+    flat_build = host / "build/demo-5555555555555555"
+    flat_build.mkdir(parents=True)
+    os.utime(flat_build, (1, 1))
+    flat_dep = host / "deps/libdemo-5555555555555555.rlib"
+    flat_dep.parent.mkdir()
+    flat_dep.touch()
+    os.utime(flat_dep, (1, 1))
+    unknown_dep = host / "deps/libdemo-6666666666666666.rlib"
+    unknown_dep.touch()
+    incremental = release / "incremental/keep"
+    incremental.mkdir(parents=True)
+    old_binary, active_binary = release / "pake-retired", release / "pake-docs-app"
+    manual_binary = release / "pake-manual"
+    for binary in (old_binary, active_binary, manual_binary):
+        binary.touch()
+        binary.chmod(0o755)
+    state_dir = state / "machine/pake-apps"
+    if mode == "no-build":
+        _make_app(home / "Applications/Docs App.app")
+        state_dir.mkdir(parents=True)
+        app = pake.PakeApp("Docs App", "https://example.test/")
+        (state_dir / "Docs App.json").write_text(pake.PakeRecord(
+            managed_by=pake.MANAGED_BY, name=app.name, url=app.url,
+            sig=pake.signature(app, "test-version", "test-version"),
+        ).model_dump_json())
+
+    def run(argv, cwd=None, **_):
+        if argv[-1] == "--version":
+            return _result(argv, stdout=b"test-version\n")
+        if Path(argv[0]) == cli:
+            assert mode not in {"dry-run", "no-build"}
+            if mode == "failed-build":
+                return _result(argv, code=1)
+            _pake_fingerprint(release / "build/pake/7777777777777777/fingerprint", 20,
+                              "bin-pake.json", stamp=2_500_000_000)
+            _make_app(Path(cwd) / "out/Docs App.app")
+        elif argv[0] == "/usr/bin/ditto":
+            shutil.copytree(argv[1], argv[2], symlinks=True)
+        return _result(argv)
+
+    outcome = apps.run_pake_phase(profile, dry_run=mode == "dry-run", runner=run)
+    assert outcome.failed == (mode == "failed-build")
+    assert all(path.exists() == (mode != "successful-build") for path in (stale, stale_flat, flat_build, flat_dep))
+    assert all(path.exists() == (mode in {"dry-run", "failed-build"}) for path in (staged, old_binary))
+    assert all(path.exists() for path in (active, same_compiler, unknown, unknown_dep, incremental,
+                                          active_binary, manual_binary, installed))
+    if mode in {"dry-run", "no-build"}:
+        assert active_work.is_dir()
+    if mode == "dry-run":
+        assert f"prune stale Pake cache {old_binary}" in outcome.actions
+        assert not (work.parent / ".pake-build.lock").exists()
+
+
+def test_pake_cache_cleanup_warns_and_does_not_follow_symlinks(tmp_path, monkeypatch):
+    cli, target = _managed_pake(tmp_path)
+    outside = tmp_path / "outside"
+    release = outside / "release"
+    release.mkdir(parents=True)
+    old_binary = release / "pake-retired"
+    old_binary.touch()
+    old_binary.chmod(0o755)
+    target.parent.mkdir()
+    target.symlink_to(outside, target_is_directory=True)
+    builder = pake.PakeBuilder(apps_dir=tmp_path / "Applications", state_dir=tmp_path / "state",
+                               work_root=tmp_path / "pake-build", pake=str(cli), runner=_pake_runner()[0])
+    staged = _make_app(builder.work_root / "Retired/Retired.app")
+    (builder.work_root / "Foreign").symlink_to(outside, target_is_directory=True)
+
+    def fail_clean(path):
+        raise PermissionError(f"cannot remove {path}")
+
+    monkeypatch.setattr(pake, "remove_path_safe", fail_clean)
+    actions, warnings = builder.prune_stale_cache([], cli.parent.parent, dry_run=False)
+    assert not actions and len(warnings) == 1 and str(staged.parent) in warnings[0]
+    assert staged.is_dir() and old_binary.is_file()
+
+
 def test_one_failing_pake_app_does_not_stop_the_others(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     packages = tmp_path / "packages"

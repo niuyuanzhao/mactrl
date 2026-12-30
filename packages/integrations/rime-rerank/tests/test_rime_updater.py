@@ -234,6 +234,29 @@ def test_unpinned_asset_ties_etag_to_recorded_digest(tmp_path: Path) -> None:
     assert seen == ['"e1"', None] and active.read_bytes() == b"v2"
 
 
+def test_revalidate_absent_allows_304_only_when_target_stays_absent(tmp_path: Path) -> None:
+    seen = []
+
+    def respond_304(request):
+        seen.append(request.headers.get("if-none-match"))
+        return httpx.Response(304)
+
+    updater = _updater(tmp_path, respond_304)
+    digest = sha256_hex(b"archive-v1")
+    result = updater.update("archive.zip", _ASSET_URL, etag='"e1"', etag_sha256=digest, revalidate_absent=True)
+    assert (result.status, result.etag, result.sha256) == ("not_modified", '"e1"', digest)
+    assert seen == ['"e1"'] and not (tmp_path / "archive.zip").exists()
+
+    # Corrupt file on disk must never send If-None-Match even with revalidate_absent=True.
+    (tmp_path / "archive.zip").write_bytes(b"corrupt")
+    seen.clear()
+    result = _updater(tmp_path, lambda req: (seen.append(req.headers.get("if-none-match")),
+                                             httpx.Response(200, headers={"etag": '"e2"'}, stream=_RawStream(b"fresh")))[1]
+                      ).update("archive.zip", _ASSET_URL, etag='"e1"', etag_sha256=digest, revalidate_absent=True)
+    assert (result.status, result.etag, seen) == ("updated", '"e2"', [None])
+    assert (tmp_path / "archive.zip").read_bytes() == b"fresh"
+
+
 def test_unpinned_asset_rejects_empty_body(tmp_path: Path) -> None:
     result = _updater(tmp_path, lambda _: httpx.Response(200, stream=_RawStream(b""))).update("a", _ASSET_URL)
     assert (result.status, result.reason) == ("rejected", "empty_asset")

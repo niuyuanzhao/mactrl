@@ -184,6 +184,9 @@ def test_first_update_composes_frost_over_ice_with_protected_overlay(tmp_path):
     staging = Path(settings.asset_root) / "staging"
     assert (staging / "rime-ice.allowlist").read_text().count("\n") == 11
     assert "ice-main/README.md" in (staging / "rime-ice.entries").read_text()
+    cache = Path(settings.asset_root) / "cache"
+    assert not (cache / "ice.zip").exists() and not (cache / "frost.zip").exists()
+    assert (cache / ".meta" / "ice.zip.json").is_file() and (cache / ".meta" / "frost.zip.json").is_file()
 
 
 def test_second_update_skips_unchanged_upstream_without_rotation(tmp_path):
@@ -216,18 +219,28 @@ def test_commit_gate_outage_falls_back_to_etag_revalidation(tmp_path):
     assert any("upstream commit unavailable" in warning for warning in log.warnings)
     assert "framework: upstream unchanged (HTTP 304), download skipped" in log.actions
     assert not log.changed
+    assert not (Path(settings.asset_root) / "cache" / "ice.zip").exists()
 
 
-def test_corrupt_cache_is_never_revalidated_or_trusted(tmp_path):
+def test_corrupt_cache_or_vendor_is_never_revalidated_or_trusted(tmp_path):
     settings, upstream = _settings(tmp_path), Upstream()
     _assets(settings, upstream).update_sources(StepLog(), dry_run=False)
     cache = Path(settings.asset_root) / "cache" / "ice.zip"
-    cache.write_bytes(cache.read_bytes()[:-10])  # truncated download, same commit upstream
+    cache.write_bytes(b"truncated")  # stray corrupt download, same commit upstream
     upstream.requests.clear()
     _assets(settings, upstream).update_sources(StepLog(), dry_run=False)
     ice = [(url, inm) for url, inm in upstream.requests if "/ice" in url and "commits" not in url]
     assert ice == [(ICE_URL, None), ("https://codeload.github.com/example/ice.zip", None)]
-    assert cache.read_bytes() == upstream.archives["ice"]
+    assert not cache.exists()  # cleaned after extraction and promotion
+
+    # Tampered extracted vendor tree also invalidates commit/ETag skipping.
+    (Path(settings.asset_root) / "vendor" / "rime-ice" / "LICENSE").write_bytes(b"tampered\n")
+    upstream.requests.clear()
+    _assets(settings, upstream).update_sources(StepLog(), dry_run=False)
+    ice = [(url, inm) for url, inm in upstream.requests if "/ice" in url and "commits" not in url]
+    assert ice == [(ICE_URL, None), ("https://codeload.github.com/example/ice.zip", None)]
+    assert (Path(settings.asset_root) / "vendor" / "rime-ice" / "LICENSE").read_bytes() == b"GPL-3.0 ice\n"
+    assert not cache.exists()
 
 
 def test_new_upstream_commit_rotates_vendor_and_updates_source(tmp_path):
@@ -260,6 +273,11 @@ def test_invariant_failure_leaves_vendor_and_source_untouched(tmp_path):
     assert _tree(Path(settings.source_dir)) == before_source
     assert _tree(Path(settings.asset_root) / "vendor" / "rime-ice") == before_vendor
     assert not Path(f"{settings.source_dir}.candidate").exists()
+    assert not (Path(settings.asset_root) / "cache" / "ice.zip").exists()
+    # Metadata was not advanced to the unpromoted commit, so fixing the overlay downloads and promotes v2.
+    (tmp_path / "overlay" / "default.custom.yaml").write_text("patch:\n  menu/page_size: 20\n", encoding="utf-8")
+    _assets(settings, upstream).update_sources(StepLog(), dry_run=False)
+    assert (Path(settings.asset_root) / "vendor" / "rime-ice" / "rime_ice.dict.yaml").read_bytes() == b"v2\n"
 
 
 class _FailOnSource(Promotion):
@@ -304,22 +322,52 @@ def test_update_dicts_requires_existing_framework_vendor(tmp_path):
     assert all("ice" not in url for url, _ in upstream.requests)
 
 
-def test_grammar_installs_verified_bytes_then_skips(tmp_path):
+def test_grammar_installs_directly_without_cache_copy_then_skips(tmp_path):
     upstream = Upstream()
     settings = _settings(tmp_path, grammar_sha=sha256_hex(upstream.grammar))
+    legacy_cache = Path(settings.asset_root) / "cache" / "demo.gram"
+    legacy_cache.parent.mkdir(parents=True)
+    legacy_cache.write_bytes(b"stale duplicate")
     log = StepLog()
     _assets(settings, upstream).update_grammar(log, dry_run=False)
     target = Path(settings.rime_dir) / "demo.gram"
     assert target.read_bytes() == upstream.grammar and log.changed
+    assert not legacy_cache.exists()  # no duplicate grammar kept in cache_dir
     inode = target.stat().st_ino
     upstream.requests.clear()
     log = StepLog()
     _assets(settings, upstream).update_grammar(log, dry_run=False)
     assert upstream.requests[-1] == ("https://objects.example.net/demo.gram", upstream.etag(upstream.grammar))
     assert target.stat().st_ino == inode and not log.changed
-    target.unlink()  # cache unchanged, deployed copy missing: reinstall without downloading
-    _assets(settings, upstream).update_grammar(StepLog(), dry_run=False)
-    assert target.read_bytes() == upstream.grammar
+    target.unlink()  # deployed copy missing: re-download unconditionally without If-None-Match
+    upstream.requests.clear()
+    log = StepLog()
+    _assets(settings, upstream).update_grammar(log, dry_run=False)
+    assert upstream.requests[-1] == ("https://objects.example.net/demo.gram", None)
+    assert target.read_bytes() == upstream.grammar and log.changed
+    assert not legacy_cache.exists()
+
+
+def test_housekeep_removes_legacy_cached_downloads_and_keeps_meta(tmp_path):
+    settings, upstream = _settings(tmp_path), Upstream()
+    assets = _assets(settings, upstream)
+    assets.update_sources(StepLog(), dry_run=False)
+    assets.update_grammar(StepLog(), dry_run=False)
+    for name in ("ice.zip", "frost.zip", "demo.gram"):
+        (assets.cache_dir / name).write_bytes(b"legacy download")
+        (assets.cache_dir / f".{name}.lock").write_bytes(b"")
+    dry_log = StepLog()
+    assets.housekeep(dry_log, dry_run=True)
+    assert not dry_log.changed and (assets.cache_dir / "demo.gram").exists()
+    assert any("removed cached downloads ice.zip, frost.zip, demo.gram" in a for a in dry_log.actions)
+
+    log = StepLog()
+    assets.housekeep(log, dry_run=False)
+    assert log.changed
+    for name in ("ice.zip", "frost.zip", "demo.gram"):
+        assert not (assets.cache_dir / name).exists()
+        assert not (assets.cache_dir / f".{name}.lock").exists()
+        assert (assets.cache_dir / ".meta" / f"{name}.json").is_file()
 
 
 def test_grammar_pin_mismatch_is_rejected_and_installed_copy_kept(tmp_path):

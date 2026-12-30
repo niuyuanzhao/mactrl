@@ -50,7 +50,7 @@ Commands (default: update):
   update-grammar     Download the octagram grammar into the Rime directory
   sync               Deploy the composed Rime tree into the Rime directory
   smoke              Invariants, helper doctor, backend checks, optional rime_deployer build
-  housekeep          Clear staging scratch (runs at the end of every update)
+  housekeep          Clear staging scratch and leftover cached downloads (runs at the end of every update)
   build-ax-probe     Compile the Accessibility context probe when missing or stale
   start|stop|restart|status|logs
                      Control the resident rerank helper. With the LaunchAgent installed: stop

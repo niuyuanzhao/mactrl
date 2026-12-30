@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 import subprocess
+import sys
 import threading
 import time
 import types
@@ -22,6 +23,7 @@ from mpclaude.session_supervisor_state import (
 from mpclaude.session_supervisor_status import render_status
 from mpclaude.session_supervisor_strings import DRAIN_START
 from mpclaude.supervisor import lease, pin_release, prune_releases, ReleaseError
+from mpcore import fs
 from mpcore.process import ProcessResult
 
 from test_session_supervisor_fakes import NEW, OLD, UNATTESTED, UNKNOWN, Harness, Ticking, h  # noqa: F401
@@ -570,20 +572,66 @@ def test_pin_release_copies_once_and_refuses_changed_bytes(tmp_path: Path) -> No
 def test_pin_release_survives_source_unlink_and_falls_back_when_clone_unavailable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from mpclaude import supervisor as sup
-
     source = tmp_path / "installed" / "claude"
     source.parent.mkdir()
     source.write_bytes(b"release cow payload")
     cloned = pin_release(source, tmp_path / "cow", version_of=lambda _: "2.1.10")
     assert cloned.binary.stat().st_ino != source.stat().st_ino
 
-    monkeypatch.setattr(sup, "_try_clone_fd", lambda _fd, _staged: False)
+    monkeypatch.setattr(fs, "_try_clone_fd", lambda _fd, _dir_fd, _name: False)
     copied = pin_release(source, tmp_path / "fallback", version_of=lambda _: "2.1.10")
     source.unlink()
     assert cloned.binary.read_bytes() == b"release cow payload"
     assert copied.binary.read_bytes() == b"release cow payload"
     assert copied.binary.stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="requires APFS clone tracking and Darwin quarantine")
+def test_pin_release_clones_real_apfs_bytes_without_quarantine(tmp_path: Path) -> None:
+    source = tmp_path / "installed"
+    source.write_bytes(b"release payload\n" * 4096)
+    source.chmod(0o755)
+    source_id = fs.apfs_clone_id(source)
+    if source_id is None:
+        pytest.skip("temporary filesystem does not expose APFS clone IDs")
+    quarantine = "com.apple.quarantine"
+    subprocess.run(["/usr/bin/xattr", "-w", quarantine, "0081;00000001;Test;", str(source)], check=True)
+    pinned = pin_release(source, tmp_path / "pins", version_of=lambda _: "2.1.11")
+    assert fs.apfs_clone_id(pinned.binary) == source_id
+    assert pinned.binary.stat().st_ino != source.stat().st_ino
+    assert pinned.binary.stat().st_mode & 0o777 == 0o700 and source.stat().st_mode & 0o777 == 0o755
+    assert quarantine in subprocess.check_output(["/usr/bin/xattr", str(source)], text=True).splitlines()
+    assert quarantine not in subprocess.check_output(["/usr/bin/xattr", str(pinned.binary)], text=True).splitlines()
+
+
+def test_pin_release_accepts_a_state_root_reached_through_a_directory_alias(tmp_path: Path) -> None:
+    source = tmp_path / "installed"
+    source.write_bytes(b"release payload")
+    real = tmp_path / "state"
+    real.mkdir()
+    alias = tmp_path / "state-alias"
+    alias.symlink_to(real, target_is_directory=True)
+    pinned = pin_release(source, alias / "pins", version_of=lambda _: "2.1.12")
+    assert pinned.binary.is_relative_to(alias) and pinned.binary.read_bytes() == b"release payload"
+    assert pinned.binary.resolve().is_relative_to(real)
+
+
+def test_pin_release_rejects_a_source_that_changed_after_hashing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from mpclaude import supervisor as sup
+
+    source = tmp_path / "installed"
+    source.write_bytes(b"release payload")
+    original = fs.clone_file_atomic
+
+    def mutate_before_clone(*args, **kwargs):
+        source.write_bytes(b"changed bytes")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(sup, "clone_file_atomic", mutate_before_clone)
+    with pytest.raises(ReleaseError, match="pinned_binary_changed"):
+        pin_release(source, tmp_path / "pins", version_of=lambda _: "2.1.12")
+    assert list((tmp_path / "pins").rglob("claude")) == []
+    assert list((tmp_path / "pins").rglob("*.tmp")) == []
 
 
 def test_pin_binary_end_to_end_with_an_executable_release(tmp_path: Path) -> None:

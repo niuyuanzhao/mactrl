@@ -175,7 +175,7 @@ class ConditionalAssetUpdater:
 
     def update(
         self, relative_path: str, url: str, *, expected_sha256: str | None = None, etag: str | None = None,
-        etag_sha256: str | None = None,
+        etag_sha256: str | None = None, revalidate_absent: bool = False,
     ) -> AssetUpdateResult:
         """Revalidate or download, verify, and atomically publish one asset under the pinned root."""
         if expected_sha256 is not None and not _SHA256.fullmatch(expected_sha256):
@@ -185,8 +185,13 @@ class ConditionalAssetUpdater:
             etag_sha256.lower() if isinstance(etag_sha256, str) and _SHA256.fullmatch(etag_sha256) else None)
         with _pinned_asset(self._root, relative_path) as (parent_fd, name):
             previous_digest = _asset_digest(parent_fd, name)
-            # Never revalidate an ETag for missing, corrupt, or differently pinned bytes.
-            conditional = _valid_etag(etag) if previous_digest is not None and previous_digest == anchor else None
+            # Never revalidate an ETag for corrupt or differently pinned bytes; absent bytes only
+            # revalidate when the caller has verified the derived tree (e.g. extracted vendor dir).
+            can_revalidate = (
+                (previous_digest is not None and previous_digest == anchor)
+                or (revalidate_absent and previous_digest is None and anchor is not None)
+            )
+            conditional = _valid_etag(etag) if can_revalidate else None
             headers = {"Accept-Encoding": "identity"}
             if conditional is not None:
                 headers["If-None-Match"] = conditional
@@ -200,7 +205,12 @@ class ConditionalAssetUpdater:
                     response_etag = response.headers.get("etag")
                     new_etag = _valid_etag(response_etag)
                     if response.status_code == 304 and conditional is not None:
-                        if not _asset_matches(parent_fd, name, anchor):
+                        still_valid = (
+                            _asset_digest(parent_fd, name) is None
+                            if previous_digest is None
+                            else _asset_matches(parent_fd, name, anchor)
+                        )
+                        if not still_valid:
                             return AssetUpdateResult("rejected", None, "active_asset_changed")
                         return AssetUpdateResult(
                             "not_modified", conditional if response_etag is None else new_etag, sha256=anchor)

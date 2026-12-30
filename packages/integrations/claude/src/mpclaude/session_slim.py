@@ -4,46 +4,64 @@ Claude Code writes the whole task list into the session file with every task rem
 files with every file snapshot. In a long session those copies are half of the file. This job keeps, of each copy, only
 what differs from the one before, so every state can still be put together again. It touches nothing from the point on
 where Claude Code still loads the file, and no other kind of line anywhere. The task lists themselves are not touched.
-Quiet subagent transcripts and tool outputs can separately be compressed by the filesystem without changing their bytes.
+Quiet files can separately be compressed by the filesystem without changing their logical contents.
 """
 
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator
 from contextlib import suppress
+from itertools import islice
 from pathlib import Path
 from typing import Any, BinaryIO
+from uuid import UUID
 
-from mpcore.fs import file_lock, load_json_object
+from mpcore.fs import file_lock, load_json_object, write_json_private
 from mpcore.process import run_argv
-from mpcore.scoped_fs import file_snapshot
+from mpcore.scoped_fs import file_snapshot, open_scoped_regular, open_scoped_root
 from mptranscripts.tail import live_start
 
-from .job_tmp_clean import JOB_TMP_RETENTION_SECONDS, clean_job_tmp
+from .job_tmp_clean import (
+    JOB_TMP_RETENTION_SECONDS, _ROSTER_MAX_AGE, _Uncertain, _invalid_constant, _live_identities, _unique_object, clean_job_tmp,
+)
 from .memory_mcp import open_transcripts
 from .paths import state_dir
+from .session_supervisor_state import SessionError
 from .settings import config_dir
 
 MIN_SAVING = 32 * 1024 * 1024
 QUIET_SECONDS = 60
 HANDOVER_SECONDS = 24 * 60 * 60
 INDEX_SECONDS = 15 * 60
-COMPRESS_MIN_AGE_SECONDS = 24 * 60 * 60
 COMPRESS_MAX_SECONDS = 300
+_FULL_INTERVAL_SECONDS = 6 * 60 * 60
 _APFS_SUFFIX = ".apfs-slim"
 _APFS_WORK_PREFIX = ".apfs-slim-"
 _COMPRESS_COMMAND_TIMEOUT = 300  # per native call, including during unlimited sweeps
 _UF_COMPRESSED = getattr(stat, "UF_COMPRESSED", 0x20)
-_COMPRESS_MIN_BYTES = 64 * 1024
+_KIB = 1024
+# Minimum quiet age, logical bytes and allocation savings.
+_APFS_POLICY = {
+    "tool-results": (1800, 64 * _KIB, 16 * _KIB),
+    "subagents": (7200, 64 * _KIB, 16 * _KIB),
+    "file-history": (1800, 32 * _KIB, 8 * _KIB),
+    "transcript": (86400, 64 * _KIB, 16 * _KIB),
+}
+_APFS_POLICY_VERSION = 1  # bump when changing compression or acceptance policy
+_APFS_CACHE_LIMIT = 65536
+_APFS_TRANSCRIPT_LIMIT = 8  # bound inode replacements that can force a transcript re-index
+_REGISTRATION_MAX_BYTES = 64 * _KIB
 _TAR_MIN_BYTES = 4 * 1024 * 1024
 _COMPRESS_MIN_FREE = 256 * 1024 * 1024
 _TAR_PIPE = '/usr/bin/tar -cf - --no-recursion -C "$1" -- "./$2" | /usr/bin/tar --hfsCompression -xf - -C "$3"'
@@ -153,11 +171,45 @@ def rewrite(path: Path, changes: list[Edit]) -> None:
         draft.unlink(missing_ok=True)
 
 
-def _handed_over(state: Path) -> set[str]:
-    """Sessions whose watches are being moved to a new Claude Code version; that recovery knows its file by its inode."""
-    recent = (file for file in (state / "supervisor").glob("sessions/*/*.json") if time.time() - file.stat().st_mtime < HANDOVER_SECONDS)
-    found = (load_json_object(file, missing={}, on_invalid="default", default={}) or {} for file in recent)
-    return {str(entry.get("session_id")) for entry in found if entry.get("monitor_recovery") and entry.get("phase") != "completed"}
+def _handed_over(state: Path, *, strict: bool = False) -> set[str]:
+    """Sessions whose watches are being moved to a new Claude Code version; recovery is tied to the inode."""
+    root = state / "supervisor" / "sessions"
+    cutoff = time.time() - HANDOVER_SECONDS
+    protected: set[str] = set()
+    try:
+        if not stat.S_ISDIR(root.lstat().st_mode):
+            raise OSError("handover state is not a directory")
+    except FileNotFoundError:
+        return protected
+
+    def on_error(exc: OSError) -> None:
+        if strict:
+            raise exc
+
+    for folder, dirs, names, fd in os.fwalk(root, follow_symlinks=False, onerror=on_error):
+        if Path(folder) == root:
+            if strict and any(stat.S_ISLNK(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode) for name in dirs):
+                raise _Uncertain
+            continue
+        dirs.clear()
+        for name in names:
+            if not name.endswith(".json"):
+                continue
+            try:
+                if os.stat(name, dir_fd=fd, follow_symlinks=False).st_mtime <= cutoff:
+                    continue
+                row = (_read_status_json(fd, name, 8 * 1024 * 1024) if strict else
+                       load_json_object(Path(folder) / name, missing={}, on_invalid="default", default={}))
+            except FileNotFoundError:
+                if strict:
+                    raise
+                continue
+            if row.get("monitor_recovery") and row.get("phase") != "completed":
+                sid = row.get("session_id")
+                if strict and (not isinstance(sid, str) or not sid):
+                    raise _Uncertain
+                protected.add(str(sid))
+    return protected
 
 
 def slim_sessions(projects: Path, state: Path, *, dry_run: bool = False) -> Iterator[dict[str, Any]]:
@@ -194,19 +246,118 @@ class _CompressionBudgetExpired(Exception):
     """The sweep has no time left for another native copy."""
 
 
+def _read_status_json(fd: int, name: str, max_bytes: int) -> dict[str, Any]:
+    with os.fdopen(open_scoped_regular(name, dir_fd=fd), "rb") as stream:
+        before = os.fstat(stream.fileno())
+        raw = stream.read(max_bytes + 1)
+        if (len(raw) != before.st_size or len(raw) > max_bytes
+                or file_snapshot(before) != file_snapshot(os.stat(name, dir_fd=fd, follow_symlinks=False))):
+            raise _Uncertain
+    row = json.loads(raw, object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
+    if not isinstance(row, dict):
+        raise _Uncertain
+    return row
+
+
+def _registered_sessions(config: Path) -> set[str]:
+    """Read native PID registrations without following links or opening special files."""
+    root = config.resolve(strict=True) / "sessions"
+    try:
+        fd = open_scoped_root(root)
+    except FileNotFoundError:
+        return set()
+    live: set[str] = set()
+    try:
+        before = os.fstat(fd)
+        for name in os.listdir(fd):
+            if not name.endswith(".json"):
+                continue
+            row = _read_status_json(fd, name, _REGISTRATION_MAX_BYTES)
+            pid, sid = row.get("pid"), row.get("sessionId")
+            if type(pid) is not int or pid <= 0 or not isinstance(sid, str) or not sid.strip():
+                raise _Uncertain
+            if name != f"{pid}.json":
+                raise _Uncertain
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                continue
+            except PermissionError:
+                pass  # Permission denial still means the session may be alive.
+            live.add(sid.casefold())
+        if file_snapshot(before) != file_snapshot(root.lstat()):
+            raise _Uncertain
+    finally:
+        os.close(fd)
+    return live
+
+
 def _compression_folders(projects: Path, on_error: Callable[[OSError], None],
-                         deadline: float | None) -> Iterator[tuple[Path, int, list[str], list[str]]]:
-    """Yield the two attachment trees, with live directory descriptors and no symlink descent."""
-    for folder, dirs, names, fd in os.fwalk(projects, follow_symlinks=False, onerror=on_error):
-        _compression_time_left(deadline)
-        path = Path(folder)
-        parts = path.relative_to(projects).parts
-        if len(parts) == 2:
-            dirs[:] = [name for name in dirs if name in ("subagents", "tool-results")]
-        elif len(parts) >= 3:
-            yield path, fd, dirs, names
-            if parts[2] == "subagents":
-                dirs.clear()  # only direct JSONL entries under subagents
+                         deadline: float | None) -> Iterator[tuple[Path, int, list[str], list[str], str, str]]:
+    """Yield candidate folders with pinned descriptors, without descending into symlinks."""
+    for root in (projects, projects.parent / "file-history"):
+        try:
+            if not stat.S_ISDIR(root.lstat().st_mode):
+                continue
+        except FileNotFoundError:
+            continue
+        for folder, dirs, names, fd in os.fwalk(root, follow_symlinks=False, onerror=on_error):
+            _compression_time_left(deadline)
+            path = Path(folder)
+            parts = path.relative_to(root).parts
+            if not parts:
+                continue
+            if root != projects:
+                yield path, fd, dirs, names, "file-history", parts[0]
+                dirs.clear()
+            elif len(parts) == 1:
+                yield path, fd, dirs, names, "transcript", ""
+            elif len(parts) == 2:
+                dirs[:] = [name for name in dirs if name in ("subagents", "tool-results")]
+            else:
+                yield path, fd, dirs, names, parts[2], parts[1]
+                if parts[2] == "subagents":
+                    dirs.clear()
+
+
+def _uuid_transcript(name: str) -> bool:
+    if not name.endswith(".jsonl"):
+        return False
+    sid = name[:-6]
+    try:
+        return str(UUID(sid)) == sid.lower()
+    except ValueError:
+        return False
+
+
+def _compression_protection(config: Path, state: Path, deadline: float | None) -> Callable[..., bool]:
+    """Check the live roster lazily, then recheck all sources before publishing a sensitive copy."""
+    roster: set[str] | None = None
+    handover: set[str] | None = None
+    refreshed = -float("inf")
+
+    def blocked(kind: str, sid: str, *, publish: bool = False) -> bool:
+        nonlocal roster, handover, refreshed
+        sid = sid.casefold()
+        try:
+            if kind != "tool-results":
+                now = time.monotonic()
+                if publish or now - refreshed >= _ROSTER_MAX_AGE:
+                    _compression_time_left(deadline)
+                    refreshed = now
+                    roster = None
+                    roster = {name.casefold() for name in _live_identities(config)}
+                    _compression_time_left(deadline)
+                if roster is None or sid in roster or sid in _registered_sessions(config):
+                    return True
+            if publish or handover is None:
+                handover = None
+                handover = {name.casefold() for name in _handed_over(state, strict=True)}
+            return sid in handover
+        except (OSError, SessionError, _Uncertain, TypeError, ValueError, RecursionError, OverflowError):
+            return True
+
+    return blocked
 
 
 def _compression_names(fd: int, dirs: list[str], names: list[str], *, dry_run: bool) -> Iterator[str]:
@@ -258,8 +409,40 @@ def _verify_source(path: Path, fd: int, before: os.stat_result) -> None:
         raise Busy from None
 
 
-def _compress_attachment(path: Path, fd: int, before: os.stat_result, state: Path, session: str,
-                         deadline: float | None) -> tuple[str, int]:
+def _copy_creation_time(source: int, target: int) -> None:
+    # Darwin's ATTR_CMN_CRTIME returns a 4-byte length followed by a 64-bit timespec.
+    attrs = struct.pack("=HHIIIII", 5, 0, 0x200, 0, 0, 0, 0)
+    libc = ctypes.CDLL(None, use_errno=True)
+    get, set_ = libc.fgetattrlist, libc.fsetattrlist
+    get.argtypes = set_.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong)
+    stamp = ctypes.create_string_buffer(20)
+    if get(source, attrs, stamp, len(stamp), 0) or set_(target, attrs, stamp.raw[4:], 16, 0):
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+
+
+def _verify_contents(path: Path, fd: int, stage: str, before: os.stat_result, staged: os.stat_result,
+                     deadline: float | None) -> os.stat_result | None:
+    with (os.fdopen(open_scoped_regular(path.name, dir_fd=fd), "rb") as original,
+          os.fdopen(open_scoped_regular(stage, dir_fd=fd), "rb") as compressed):
+        if file_snapshot(os.fstat(original.fileno())) != file_snapshot(before):
+            raise Busy
+        if file_snapshot(os.fstat(compressed.fileno())) != file_snapshot(staged):
+            return None
+        while True:
+            _compression_time_left(deadline)
+            first = original.read(_BLOCK)
+            if first != compressed.read(_BLOCK):
+                _verify_source(path, fd, before)
+                return None
+            if not first:
+                _copy_creation_time(original.fileno(), compressed.fileno())
+                os.utime(compressed.fileno(), ns=(before.st_atime_ns, before.st_mtime_ns))
+                return os.fstat(compressed.fileno())
+
+
+def _compress_attachment(path: Path, fd: int, before: os.stat_result, min_saving: int,
+                         can_publish: Callable[[], bool], deadline: float | None) -> tuple[str, int]:
     """Stage a compressed copy privately, then publish through a sibling only if the source still matches."""
     stage = f".{path.name}{_APFS_SUFFIX}"
     _verify_source(path, fd, before)
@@ -285,7 +468,6 @@ def _compress_attachment(path: Path, fd: int, before: os.stat_result, state: Pat
         if not result.st_flags & _UF_COMPRESSED:
             return "skipped_incompressible", 0
         os.chmod(draft, stat.S_IMODE(before.st_mode), follow_symlinks=False)
-        os.utime(draft, ns=(before.st_atime_ns, before.st_mtime_ns), follow_symlinks=False)
         os.link(draft, stage, dst_dir_fd=fd, follow_symlinks=False)  # never overwrite another staging entry
         try:
             draft.unlink()
@@ -295,11 +477,20 @@ def _compress_attachment(path: Path, fd: int, before: os.stat_result, state: Pat
                 return "failed", 0
             allocated = before.st_blocks * 512
             saved = allocated - staged.st_blocks * 512
-            if not staged.st_flags & _UF_COMPRESSED or saved < max(16384, allocated // 10):
+            if not staged.st_flags & _UF_COMPRESSED or saved < min_saving or 10 * saved < allocated:
                 return "skipped_incompressible", 0
-            if session in _handed_over(state):
+            final = _verify_contents(path, fd, stage, before, staged, deadline)
+            if final is None or (final.st_mode, final.st_uid, final.st_gid, final.st_flags, final.st_nlink,
+                                 final.st_size, final.st_atime_ns, final.st_mtime_ns, final.st_birthtime) != (
+                before.st_mode, before.st_uid, before.st_gid, before.st_flags | _UF_COMPRESSED, 1,
+                before.st_size, before.st_atime_ns, before.st_mtime_ns, before.st_birthtime,
+            ):
+                return "failed", 0
+            if not can_publish():
                 raise Busy
             _compression_time_left(deadline)
+            if file_snapshot(final) != file_snapshot(os.stat(stage, dir_fd=fd, follow_symlinks=False)):
+                return "failed", 0
             _verify_source(path, fd, before)
             os.replace(stage, path.name, src_dir_fd=fd, dst_dir_fd=fd)
         finally:
@@ -309,47 +500,81 @@ def _compress_attachment(path: Path, fd: int, before: os.stat_result, state: Pat
 
 
 def compress_projects(projects: Path, state: Path, *, dry_run: bool = False,
-                      min_age_seconds: int = COMPRESS_MIN_AGE_SECONDS, max_seconds: int = COMPRESS_MAX_SECONDS) -> dict[str, Any]:
-    """Compress quiet attachment files in place on macOS and return one summary for the entire sweep."""
+                      min_age_seconds: int | None = None, max_seconds: int = COMPRESS_MAX_SECONDS) -> dict[str, Any]:
+    """Compress quiet files on macOS using per-kind age floors and return one sweep summary."""
     if max_seconds < 0:
         raise ValueError("compression time limit must be non-negative")
-    counts = dict.fromkeys(("scanned", "compressed", "skipped_already", "skipped_incompressible", "busy", "failed", "saved_bytes"), 0)
-    if sys.platform != "darwin" or min_age_seconds <= 0:
+    counts = dict.fromkeys(("scanned", "compressed", "compressed_transcripts", "skipped_already", "skipped_cached",
+                            "skipped_incompressible", "busy", "failed", "saved_bytes"), 0)
+    if sys.platform != "darwin" or (min_age_seconds is not None and min_age_seconds <= 0):
         return {**counts, "ended": "unsupported" if sys.platform != "darwin" else "disabled"}
     projects = projects.absolute()
     deadline = time.monotonic() + max_seconds if max_seconds else None
-    cutoff = time.time_ns() - min_age_seconds * 1_000_000_000
-
-    def scan_error(exc: OSError) -> None:
-        if not isinstance(exc, FileNotFoundError):
-            counts["failed"] += 1
+    started = time.time_ns()
+    blocked = _compression_protection(projects.parent, state, deadline)
+    cache_path = state / "apfs-skip.json"
+    try:
+        previous = load_json_object(cache_path, missing={}, on_invalid="default", default={})
+    except (OSError, RecursionError):
+        previous = {}
+        counts["failed"] += 1
+    cache = dict(islice(previous.items(), _APFS_CACHE_LIMIT))
+    observed: set[str] = set()
 
     ended = "dry_run" if dry_run else "done"
+
+    def scan_error(exc: OSError) -> None:
+        nonlocal ended
+        if not isinstance(exc, FileNotFoundError):
+            counts["failed"] += 1
+            ended = "failed"
     try:
-        protected = _handed_over(state)
-        for folder, fd, dirs, names in _compression_folders(projects, scan_error, deadline):
-            _, session, kind, *_ = folder.relative_to(projects).parts
+        for folder, fd, dirs, names, kind, parent_sid in _compression_folders(projects, scan_error, deadline):
+            min_age, min_bytes, min_saving = _APFS_POLICY[kind]
+            cutoff = started - max(min_age, min_age_seconds or 0) * 1_000_000_000
             try:
                 for name in _compression_names(fd, dirs, names, dry_run=dry_run):
                     _compression_time_left(deadline)
-                    if kind == "subagents" and not name.endswith(".jsonl"):
+                    if ((kind == "subagents" and not name.endswith(".jsonl"))
+                            or (kind == "transcript" and not _uuid_transcript(name))):
                         continue
                     counts["scanned"] += 1
+                    path = folder / name
+                    key = str(path.relative_to(projects.parent))
                     try:
-                        before = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size < _COMPRESS_MIN_BYTES:
+                        try:
+                            before = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                        except FileNotFoundError:
                             continue
+                        identity = [*file_snapshot(before), _APFS_POLICY_VERSION]
+                        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size < min_bytes:
+                            continue
+                        if cache.get(key) == identity:
+                            observed.add(key)
+                            counts["skipped_cached"] += 1
+                            continue
+                        cache.pop(key, None)
+                        sid = parent_sid or path.stem
                         if before.st_flags & _UF_COMPRESSED:
                             counts["skipped_already"] += 1
-                        elif before.st_mtime_ns >= cutoff or session in protected:
+                        elif before.st_mtime_ns > cutoff or blocked(kind, sid):
                             counts["busy"] += 1
-                        elif not dry_run and shutil.disk_usage(folder).free >= max(2 * before.st_size, _COMPRESS_MIN_FREE):
-                            outcome, saved = _compress_attachment(folder / name, fd, before, state, session, deadline)
+                        elif (not dry_run and (kind != "transcript" or counts["compressed_transcripts"] < _APFS_TRANSCRIPT_LIMIT)
+                              and shutil.disk_usage(folder).free >= max(2 * before.st_size, _COMPRESS_MIN_FREE)):
+                            saving = 16 * _KIB if kind == "file-history" and before.st_size >= 64 * _KIB else min_saving
+                            outcome, saved = _compress_attachment(
+                                path, fd, before, saving, lambda: not blocked(kind, sid, publish=True), deadline,
+                            )
                             counts[outcome] += 1
                             counts["saved_bytes"] += saved
+                            counts["compressed_transcripts"] += kind == "transcript" and outcome == "compressed"
+                            if outcome == "skipped_incompressible" and len(cache) < _APFS_CACHE_LIMIT:
+                                _verify_source(path, fd, before)
+                                cache[key] = identity
+                                observed.add(key)
                     except Busy:
                         counts["busy"] += 1
-                    except (OSError, subprocess.SubprocessError):
+                    except (OSError, subprocess.SubprocessError, ValueError):
                         counts["failed"] += 1
             except OSError as exc:
                 scan_error(exc)
@@ -357,6 +582,13 @@ def compress_projects(projects: Path, state: Path, *, dry_run: bool = False,
         ended = "budget"
     except OSError as exc:
         scan_error(exc)
+    if ended == "done":
+        cache = {key: identity for key, identity in cache.items() if key in observed}
+    if not dry_run and cache != previous:
+        try:
+            write_json_private(cache_path, cache)
+        except OSError:
+            counts["failed"] += 1
     return {**counts, "ended": ended}
 
 
@@ -364,14 +596,15 @@ def compress_projects(projects: Path, state: Path, *, dry_run: bool = False,
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Shorten transcripts, compress attachments, and clear stale job scratch space."""
+    """Compress quiet files every run; scheduled runs limit full maintenance to every six hours."""
     parser = argparse.ArgumentParser(
-        prog="mpclaude-session-slim", description="Shorten transcripts, compress quiet attachments, and clear stale job scratch space.",
+        prog="mpclaude-session-slim", description="Shorten transcripts, compress quiet files, and clear stale job scratch space.",
     )
     parser.add_argument("--dry-run", action="store_true", help="inspect files without changing them or estimating APFS savings")
+    parser.add_argument("--scheduled", action="store_true", help="run full maintenance only if due; always sweep APFS")
     parser.add_argument(
-        "--compress-min-age-seconds", type=int, default=COMPRESS_MIN_AGE_SECONDS,
-        help="minimum attachment age for APFS compression (default: %(default)s; nonpositive disables compression)",
+        "--compress-min-age-seconds", type=int,
+        help="raise the per-kind minimum age for compression; a nonpositive value disables compression",
     )
     parser.add_argument(
         "--compress-max-seconds", type=int, default=COMPRESS_MAX_SECONDS,
@@ -391,25 +624,35 @@ def main(argv: list[str] | None = None) -> int:
     projects = config / "projects"
     try:
         with file_lock(state / "session-slim.lock", blocking=False):
-            if not args.dry_run:
-                for left in projects.glob(f"*/.*{_SUFFIX}"):
-                    left.unlink(missing_ok=True)
-            print(json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}), flush=True)
+            started = time.time()
+            marker = state / "session-slim-cadence.json"
+            last_full = None
+            if args.scheduled:
+                record = load_json_object(marker, missing={}, on_invalid="default", default={})
+                last_full = record.get("last_full_run_at")
+            full = (not args.scheduled or type(last_full) not in (int, float) or not 0 <= last_full <= started
+                    or started - last_full >= _FULL_INTERVAL_SECONDS)
+            print(json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "full": full}), flush=True)
             failed = replaced = 0
-            for report in slim_sessions(projects, state, dry_run=args.dry_run):
-                print(json.dumps(report), flush=True)
-                failed += report["ended"] in ("failed", "disk full")
-                replaced += report["ended"] == "done"
-            for report in clean_job_tmp(config, handed_over=lambda: _handed_over(state), dry_run=args.dry_run,
-                                        retention_seconds=args.job_tmp_retention_seconds):
-                print(json.dumps(report), flush=True)
-                failed += report["ended"] == "failed"
+            if full:
+                if not args.dry_run:
+                    write_json_private(marker, {"last_full_run_at": started})
+                    for left in projects.glob(f"*/.*{_SUFFIX}"):
+                        left.unlink(missing_ok=True)
+                for report in slim_sessions(projects, state, dry_run=args.dry_run):
+                    print(json.dumps(report), flush=True)
+                    failed += report["ended"] in ("failed", "disk full")
+                    replaced += report["ended"] == "done"
+                for report in clean_job_tmp(config, handed_over=lambda: _handed_over(state), dry_run=args.dry_run,
+                                            retention_seconds=args.job_tmp_retention_seconds):
+                    print(json.dumps(report), flush=True)
+                    failed += report["ended"] == "failed"
+                if replaced and (index := open_transcripts()) is not None:
+                    print(json.dumps({"index": index.backfill_index(max_seconds=INDEX_SECONDS)}), flush=True)
             compressed = compress_projects(projects, state, dry_run=args.dry_run,
                                            min_age_seconds=args.compress_min_age_seconds, max_seconds=args.compress_max_seconds)
             print(json.dumps({"apfs_compress": compressed}), flush=True)
             failed += compressed["failed"]
-            if replaced and (index := open_transcripts()) is not None:  # the index starts over with a replaced file; not in a request
-                print(json.dumps({"index": index.backfill_index(max_seconds=INDEX_SECONDS)}), flush=True)
     except BlockingIOError:
         print("another run is at work", file=sys.stderr)
         return 0

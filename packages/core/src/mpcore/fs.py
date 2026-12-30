@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import fcntl
 import fnmatch
@@ -11,11 +12,14 @@ import os
 import plistlib
 import shutil
 import stat
+import struct
+import sys
 import tempfile
 import time
+import uuid
 import xml.parsers.expat
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -172,6 +176,170 @@ def _write_atomic(
         raise
     _fsync_directory(parent)
     return os.lstat(target).st_ino
+
+
+_CLONE_UNSUPPORTED = frozenset({errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS})
+_CLONE_NOFOLLOW = 0x0001
+_CLONE_NOOWNERCOPY = 0x0002
+_ATTR_CMN_RETURNED_ATTRS = 0x80000000
+_ATTR_CMNEXT_CLONEID = 0x00000100
+_FSOPT_ATTR_CMN_EXTENDED = 0x00000020
+# These inherited flags can prevent chmod, unlink, or replacement of the staged inode.
+_CLONE_BLOCKING_FLAGS = (stat.UF_IMMUTABLE | stat.UF_APPEND | stat.SF_IMMUTABLE | stat.SF_APPEND
+                         | stat.SF_NOUNLINK | getattr(stat, "SF_RESTRICTED", 0))
+
+
+def _try_clone_fd(source_fd: int, parent_fd: int, name: str) -> bool:
+    if sys.platform != "darwin":
+        return False
+    try:
+        clone = ctypes.CDLL(None, use_errno=True).fclonefileat
+    except AttributeError:
+        return False
+    clone.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+    clone.restype = ctypes.c_int
+    if clone(source_fd, parent_fd, os.fsencode(name), _CLONE_NOFOLLOW | _CLONE_NOOWNERCOPY) == 0:
+        return True
+    error = ctypes.get_errno()
+    if error in _CLONE_UNSUPPORTED:
+        return False
+    raise OSError(error, os.strerror(error), name)
+
+
+def _remove_clone_quarantine(fd: int) -> None:
+    # Python exposes no descriptor-based xattr API on Darwin. Remove only quarantine, not other metadata.
+    remove = ctypes.CDLL(None, use_errno=True).fremovexattr
+    remove.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+    remove.restype = ctypes.c_int
+    if remove(fd, _QUARANTINE_ATTR.encode("ascii"), 0) != 0:
+        error = ctypes.get_errno()
+        if error != errno.ENOATTR:
+            raise OSError(error, os.strerror(error), _QUARANTINE_ATTR)
+
+
+def _copy_from_fd(source_fd: int, target_fd: int) -> None:
+    offset = 0
+    while chunk := os.pread(source_fd, 1024 * 1024, offset):
+        _write_all_fd(target_fd, chunk, error_message="Short write during file copy.")
+        offset += len(chunk)
+
+
+def clone_file_atomic(
+    source: Path | str | int,
+    path: Path | str,
+    *,
+    file_mode: int,
+    expected_digest: str | None = None,
+    expected_target: os.stat_result | None = None,
+    clone_only: bool = False,
+) -> Literal["cloned", "copied", "unsupported"]:
+    """Atomically publish a copy at ``path`` and return how it was made.
+
+    A regular source fd is borrowed without changing its offset. Source paths and
+    the existing destination parent are opened without following symlinks. A
+    clone does not inherit source ownership, ACLs, or quarantine. When supplied,
+    ``expected_digest`` is the SHA-256 of the staged bytes and ``expected_target``
+    is the destination snapshot checked just before replacement. ``clone_only``
+    leaves the destination untouched when cloning is unavailable. Callers must
+    lock to serialize with competing writers.
+    """
+    from mpcore.scoped_fs import file_snapshot, open_beneath_root, open_scoped_root
+
+    target = Path(path)
+    if target.name in ("", ".."):
+        raise ValueError("Copy target must name a file.")
+    with ExitStack() as opened:
+        if isinstance(source, int):
+            source_fd = source
+        else:
+            source_path = Path(source)
+            source_fd = opened.enter_context(open_beneath_root(source_path.parent, (source_path.name,)))
+        info = os.fstat(source_fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Copy source must be a regular file.")
+        parent_fd = open_scoped_root(target.parent)
+        opened.callback(os.close, parent_fd)
+        staged = f".clone-{uuid.uuid4().hex}.tmp"
+        # Use the byte-copy path when inherited flags or owner mode would block opening/finalizing the clone.
+        cloned = (bool(info.st_mode & stat.S_IRUSR) and not (getattr(info, "st_flags", 0) & _CLONE_BLOCKING_FLAGS)
+                  and _try_clone_fd(source_fd, parent_fd, staged))
+        if not cloned and clone_only:
+            return "unsupported"
+        flags = os.O_NOFOLLOW | os.O_NONBLOCK
+        if not cloned:
+            flags |= os.O_RDWR | os.O_CREAT | os.O_EXCL
+        try:
+            fd = os.open(staged, flags, 0o600, dir_fd=parent_fd)
+        except BaseException:
+            if cloned:
+                os.unlink(staged, dir_fd=parent_fd)
+            raise
+        try:
+            if cloned:
+                _remove_clone_quarantine(fd)
+            else:
+                _copy_from_fd(source_fd, fd)
+            if expected_digest is not None:
+                os.lseek(fd, 0, os.SEEK_SET)
+                with os.fdopen(fd, "rb", closefd=False) as verify:
+                    digest = hashlib.file_digest(verify, "sha256").hexdigest()
+                if digest != expected_digest:
+                    raise DigestMismatchError(
+                        "Staged file does not match the expected digest.",
+                        expected_digest=expected_digest, actual_digest=digest,
+                    )
+            os.fchmod(fd, file_mode)
+            os.fsync(fd)
+            if expected_target is not None:
+                try:
+                    current = os.stat(target.name, dir_fd=parent_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    current = None
+                if current is None or file_snapshot(current) != file_snapshot(expected_target):
+                    raise OSError(errno.EBUSY, "Copy target changed before publication", str(target))
+            os.replace(staged, target.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        finally:
+            os.close(fd)
+            with suppress(FileNotFoundError):
+                os.unlink(staged, dir_fd=parent_fd)
+        _fsync_dir_fd(parent_fd)
+        return "cloned" if cloned else "copied"
+
+
+def apfs_clone_id(path: Path | str) -> tuple[int, int] | None:
+    """Read a regular file's (device, APFS data-stream ID), or None if unavailable.
+
+    Equal IDs on the same volume identify full clones, or names of the same inode.
+    This metadata probe does not read file bytes or follow symlinks.
+    """
+    if sys.platform != "darwin":
+        return None
+    from mpcore.scoped_fs import open_beneath_root
+
+    target = Path(path)
+    with ExitStack() as opened:
+        try:
+            fd = opened.enter_context(open_beneath_root(target.parent, (target.name,)))
+        except (FileNotFoundError, NotADirectoryError, ValueError):
+            return None
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                return None
+            raise
+        attr = struct.pack("=HHIIIII", 5, 0, _ATTR_CMN_RETURNED_ATTRS, 0, 0, 0, _ATTR_CMNEXT_CLONEID)
+        result = ctypes.create_string_buffer(32)
+        probe = ctypes.CDLL(None, use_errno=True).fgetattrlist
+        probe.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong]
+        probe.restype = ctypes.c_int
+        if probe(fd, attr, result, len(result), _FSOPT_ATTR_CMN_EXTENDED) != 0:
+            error = ctypes.get_errno()
+            if error in _CLONE_UNSUPPORTED or error == errno.EINVAL:
+                return None
+            raise OSError(error, os.strerror(error), str(target))
+        size, _, _, _, _, returned, clone_id = struct.unpack("=6IQ", result.raw)
+        if size == len(result) and returned & _ATTR_CMNEXT_CLONEID and clone_id:
+            return os.fstat(fd).st_dev, clone_id
+    return None
 
 
 def _write_create_exclusive(

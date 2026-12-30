@@ -216,8 +216,9 @@ def attachment(projects, name="subagents/agent-fixture.jsonl", *, data=COMPRESSI
 
 
 @pytest.fixture
-def apfs(tmp_path):
+def apfs(tmp_path, monkeypatch):
     projects, state = tmp_path / "projects", tmp_path / "state"
+    monkeypatch.setattr(session_slim, "_live_identities", lambda _config: set())
     return projects, state
 
 
@@ -311,8 +312,9 @@ def test_ineligible_and_symlinked_paths_never_reach_compressors(apfs, tmp_path, 
         pytest.fail("ineligible attachment reached the compressor")
 
     monkeypatch.setattr(session_slim, "_run_compressor", forbidden)
-    assert compress(apfs) == {"scanned": 6, "compressed": 0, "skipped_already": 0, "skipped_incompressible": 0,
-                             "busy": 2, "failed": 0, "saved_bytes": 0, "ended": "done"}
+    assert compress(apfs) == {"scanned": 6, "compressed": 0, "compressed_transcripts": 0, "skipped_already": 0,
+                             "skipped_cached": 0, "skipped_incompressible": 0, "busy": 2, "failed": 0, "saved_bytes": 0,
+                             "ended": "done"}
     assert all(p.stat(follow_symlinks=False).st_ino == inode for p, inode in inodes.items())
     assert linked.stat().st_nlink == 2
 
@@ -377,7 +379,7 @@ def test_disk_space_and_dry_run_do_not_stage(apfs, monkeypatch):
 
 
 @DARWIN
-@pytest.mark.parametrize("bad_stage", ["too-small", "too-little-saving", "missing", "failed"])
+@pytest.mark.parametrize("bad_stage", ["too-small", "wrong-bytes", "too-little-saving", "missing", "failed"])
 def test_failed_or_insufficient_stage_does_not_replace(apfs, monkeypatch, bad_stage):
     path = attachment(apfs[0])
     before = path.stat()
@@ -385,13 +387,14 @@ def test_failed_or_insufficient_stage_does_not_replace(apfs, monkeypatch, bad_st
 
     def stage(argv, **kwargs):
         draft = Path(argv[-1])
-        if bad_stage == "too-small":
-            Path(argv[-2]).with_name("short").write_bytes(COMPRESSIBLE[:80000])
-            argv[-2] = str(path.with_name("short"))
+        if bad_stage in ("too-small", "wrong-bytes"):
+            other = path.with_name("other")
+            other.write_bytes(COMPRESSIBLE[:80000] if bad_stage == "too-small" else b"Y" * before.st_size)
+            argv[-2] = str(other)
             try:
                 return native(argv, **kwargs)
             finally:
-                path.with_name("short").unlink()
+                other.unlink()
         if bad_stage == "too-little-saving":
             shutil = session_slim.shutil
             shutil.copyfile(path, draft)
@@ -473,3 +476,201 @@ def test_cli_apfs_options_and_single_summary(place, capsys):
     with pytest.raises(SystemExit, match="2"):
         main(["--compress-max-seconds", "-1"])
     assert "compression time limit must be non-negative" in capsys.readouterr().err
+
+
+SID = "d90cbe7e-60bd-421b-ad2f-e72c5f796062"
+
+
+def quiet_file(path: Path, seconds: int, data: bytes = COMPRESSIBLE) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    path.chmod(0o640)
+    age(path, seconds)
+    return path
+
+
+def live_registration(config: Path, sid: str, pid: int) -> Path:
+    record = config / "sessions" / f"{pid}.json"
+    record.parent.mkdir(exist_ok=True)
+    record.write_text(json.dumps({"pid": pid, "sessionId": sid}))
+    return record
+
+
+@DARWIN
+def test_incompressible_cache_survives_restart_and_invalidates_on_ctime_and_policy(apfs, monkeypatch):
+    projects, state = apfs
+    path = attachment(projects, "tool-results/opaque.bin", data=random.Random(376).randbytes(64 * 1024))
+    before = path.stat()
+    cache_path = state / "apfs-skip.json"
+    commands = record_compressors(monkeypatch)
+    assert compress(apfs)["skipped_incompressible"] == 1 and commands == ["ditto"]
+    assert stat.S_IMODE(cache_path.stat().st_mode) == 0o600
+    [identity] = json.loads(cache_path.read_text()).values()
+    assert identity == [before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns,
+                        session_slim._APFS_POLICY_VERSION]
+    stamp = cache_path.stat()
+    commands.clear()
+    assert compress(apfs)["skipped_cached"] == 1 and not commands
+    assert cache_path.stat().st_mtime_ns == stamp.st_mtime_ns
+    monkeypatch.setattr(session_slim, "_APFS_POLICY_VERSION", session_slim._APFS_POLICY_VERSION + 1)
+    assert compress(apfs)["skipped_incompressible"] == 1 and commands == ["ditto"]
+    path.write_bytes(b"abcd" * (before.st_size // 4))
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert (path.stat().st_ino, path.stat().st_size, path.stat().st_mtime_ns) == (before.st_ino, before.st_size, before.st_mtime_ns)
+    assert compress(apfs)["compressed"] == 1 and commands == ["ditto", "ditto"]
+    assert json.loads(cache_path.read_text()) == {}
+
+
+@DARWIN
+def test_cache_prunes_only_after_a_complete_writable_sweep(apfs, monkeypatch):
+    projects, state = apfs
+    path = attachment(projects, "tool-results/opaque.bin", data=random.Random(51).randbytes(64 * 1024))
+    assert compress(apfs)["skipped_incompressible"] == 1
+    cache_path = state / "apfs-skip.json"
+    cached = cache_path.read_bytes()
+    path.unlink()
+    assert compress(apfs, dry_run=True)["ended"] == "dry_run" and cache_path.read_bytes() == cached
+    with monkeypatch.context() as patch:
+        def expired(_deadline):
+            raise session_slim._CompressionBudgetExpired
+
+        patch.setattr(session_slim, "_compression_time_left", expired)
+        assert compress(apfs)["ended"] == "budget" and cache_path.read_bytes() == cached
+    assert compress(apfs)["ended"] == "done" and json.loads(cache_path.read_text()) == {}
+
+
+@DARWIN
+@pytest.mark.parametrize("size,min_saving", [(32 * 1024, 8 * 1024), (64 * 1024, 16 * 1024)])
+def test_file_history_lower_threshold_preserves_bytes_and_metadata(apfs, size, min_saving):
+    config = apfs[0].parent
+    data = (b"saved file content\n" * size)[:size]
+    saved = quiet_file(config / "file-history" / SID / "5678@v7", 2000, data)
+    age(saved, 1900)  # Creation predates mtime: native ditto/tar alone do not preserve this.
+    before = saved.stat()
+    report = compress(apfs)
+    after = saved.stat()
+    assert report["compressed"] == 1 and after.st_flags & stat.UF_COMPRESSED
+    assert report["saved_bytes"] == (before.st_blocks - after.st_blocks) * 512 >= min_saving
+    assert report["saved_bytes"] * 10 >= before.st_blocks * 512
+    assert (after.st_mode, after.st_atime_ns, after.st_mtime_ns, after.st_birthtime) == (
+        before.st_mode, before.st_atime_ns, before.st_mtime_ns, before.st_birthtime,
+    )
+    assert saved.read_bytes() == data and set(saved.parent.iterdir()) == {saved}
+
+
+@DARWIN
+def test_per_kind_ages_hardlinks_and_noncanonical_paths(apfs):
+    projects, _ = apfs
+    history = projects.parent / "file-history" / SID
+    tool = quiet_file(projects / "project" / SID / "tool-results" / "nested" / "output", 1900)
+    subagent = quiet_file(projects / "project" / SID / "subagents" / "agent.jsonl", 7190)
+    transcript = quiet_file(projects / "project" / f"{SID}.jsonl", 86390)
+    other = quiet_file(projects / "project" / "not-a-uuid.jsonl", 90000)
+    fresh = quiet_file(history / "new@v1", 1790)
+    link = quiet_file(history / "linked@v2", 1900)
+    (projects.parent / "linked").hardlink_to(link)
+    nested = quiet_file(history / "nested" / "backups@v3", 2000)
+    before = {p: p.stat().st_ino for p in (subagent, transcript, other, fresh, link, nested)}
+    report = compress(apfs)
+    assert report["compressed"] == 1 and tool.stat().st_flags & stat.UF_COMPRESSED
+    assert report["busy"] == 3 and before == {path: path.stat().st_ino for path in before}
+    age(subagent, 7300)
+    age(transcript, 87000)
+    report = compress(apfs)
+    assert (report["compressed"], report["compressed_transcripts"]) == (2, 1)
+    for path in (subagent, transcript):
+        assert path.stat().st_ino != before[path] and path.read_bytes() == COMPRESSIBLE
+
+
+@DARWIN
+@pytest.mark.parametrize("protection", ["roster", "pid", "handover", "roster-error", "pid-error", "handover-error"])
+def test_sensitive_apfs_paths_require_verified_inactive_parent(apfs, monkeypatch, protection):
+    projects, state = apfs
+    config = projects.parent
+    # disjoint trees, so a wrong session ID in any one scanner fails this test
+    transcript = quiet_file(projects / "p" / f"{SID}.jsonl", 87000)
+    history = quiet_file(config / "file-history" / SID / "1234@v2", 1900)
+    agent = quiet_file(projects / "p" / SID / "subagents" / "agent-a.jsonl", 7300)
+    watched = state / "supervisor" / "sessions" / "generation" / "job.json"
+    if protection == "roster":
+        monkeypatch.setattr(session_slim, "_live_identities", lambda _config: {SID})
+    elif protection == "roster-error":
+        def broken(_config):
+            raise session_slim.SessionError("agents_output_invalid")
+
+        monkeypatch.setattr(session_slim, "_live_identities", broken)
+    elif protection.startswith("pid"):
+        record = live_registration(config, SID, os.getpid())
+        if protection == "pid-error":
+            record.write_text('{"pid": true}')
+    else:
+        watched.parent.mkdir(parents=True)
+        watched.write_text("{" if protection.endswith("error") else json.dumps({
+            "session_id": SID, "phase": "recovering", "monitor_recovery": {"offset": 42},
+        }))
+    old = [p.stat().st_ino for p in (transcript, history, agent)]
+    assert compress(apfs)["busy"] == 3
+    assert [p.stat().st_ino for p in (transcript, history, agent)] == old
+
+
+@DARWIN
+@pytest.mark.parametrize("becomes_live", ["roster", "pid"])
+def test_top_level_rechecks_active_sources_after_native_copy(apfs, monkeypatch, becomes_live):
+    projects, _ = apfs
+    path = quiet_file(projects / "p" / f"{SID}.jsonl", 87000)
+    inode = path.stat().st_ino
+    native = session_slim._run_compressor
+
+    def resume(argv, deadline):
+        native(argv, deadline)
+        if becomes_live == "roster":
+            monkeypatch.setattr(session_slim, "_live_identities", lambda _config: {SID})
+        else:
+            live_registration(projects.parent, SID, os.getpid())
+
+    monkeypatch.setattr(session_slim, "_run_compressor", resume)
+    report = compress(apfs)
+    assert (report["busy"], report["compressed"], report["failed"]) == (1, 0, 0)
+    assert path.stat().st_ino == inode and path.read_bytes() == COMPRESSIBLE
+
+
+@DARWIN
+def test_top_level_inode_changes_are_batched_and_index_refreshes_same_bytes(apfs, monkeypatch):
+    from mptranscripts.store import TranscriptStore
+
+    projects, state = apfs
+    paths = [quiet_file(projects / "p" / f"{sid}.jsonl", 87000, text(said("u1", "text " * 20000)))
+             for sid in (SID, "d90cbe7e-60bd-421b-ad2f-e72c5f796063")]
+    state.mkdir()
+    index = TranscriptStore(state / "index.db", projects)
+    for path in paths:
+        assert index.refresh(path.stem, path=path)
+    monkeypatch.setattr(session_slim, "_APFS_TRANSCRIPT_LIMIT", 1)
+    for _ in range(2):
+        assert compress(apfs)["compressed_transcripts"] == 1
+    for path in paths:
+        assert path.stat().st_flags & stat.UF_COMPRESSED
+        # The existing public refresh observes the replaced inode and safely resets the cursor.
+        assert index.index_session(path.stem, path).reset
+        assert index.refresh(path.stem, path=path)
+        assert [turn.text for turn in index.get_turns(path.stem)] == ["text " * 20000]
+
+
+def test_scheduled_apfs_every_two_hours_and_full_work_every_six(place, monkeypatch):
+    now = 100_000
+    calls = []
+    monkeypatch.setattr(session_slim.time, "time", lambda: now)
+    monkeypatch.setattr(session_slim, "slim_sessions", lambda *_a, **_kw: calls.append("slim") or [{"ended": "done"}])
+    monkeypatch.setattr(session_slim, "clean_job_tmp", lambda *_a, **_kw: calls.append("jobs") or [])
+    monkeypatch.setattr(session_slim, "open_transcripts", lambda: SimpleNamespace(backfill_index=lambda **_kw: calls.append("index")))
+    monkeypatch.setattr(session_slim, "compress_projects", lambda *_a, **_kw: calls.append("apfs") or {"failed": 0})
+    marker = place.parents[3] / "state" / "session-slim-cadence.json"
+    assert main(["--scheduled", "--dry-run"]) == 0 and not marker.exists()
+    calls.clear()
+    for delta, expected in [(0, ["slim", "jobs", "index", "apfs"]), (7200, ["apfs"]), (14400, ["apfs"]),
+                            (21600, ["slim", "jobs", "index", "apfs"])]:
+        now = 100_000 + delta
+        assert main(["--scheduled"]) == 0 and calls == expected
+        calls.clear()
+    assert json.loads(marker.read_text()) == {"last_full_run_at": now}
+    assert main([]) == 0 and calls == ["slim", "jobs", "index", "apfs"]

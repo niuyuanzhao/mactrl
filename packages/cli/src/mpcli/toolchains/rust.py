@@ -7,7 +7,8 @@ from pathlib import Path
 import re
 from typing import Any
 
-from mpcli.machine import MachineContext, machine_context
+from mpcore.fs import file_lock, remove_path_safe
+from mpcli.machine import MachineContext, machine_context, offline_requested
 from mpcli.manifest import active_packages, inspect_managed_packages
 from mpcli.phases import PhaseResult
 from mpcli.runner import Runner, checked_run, describe_failure, succeeded
@@ -54,8 +55,37 @@ def _run(ctx: MachineContext, argv: list[str], *, capture: bool = True) -> None:
     )
 
 
-def run_phase(profile: Any, *, dry_run: bool, runner: Runner | None = None) -> PhaseResult:
-    """Ensure stable is the default, update it, link the rustup shims, then sync crates."""
+def _clean_cargo_cache(ctx: MachineContext, actions: list[str], warnings: list[str]) -> None:
+    cargo_home = ctx.rust_root / "cargo"
+    try:
+        if cargo_home.resolve() != ctx.home.resolve() / cargo_home.relative_to(ctx.home):
+            warnings.append(f"could not clean Cargo cache: unsafe CARGO_HOME {cargo_home}")
+            return
+        caches: list[Path] = []
+        for group, names in (("registry", ("cache", "src")), ("git", ("checkouts", "db"))):
+            root = cargo_home / group
+            if root.is_symlink():
+                warnings.append(f"could not clean Cargo cache: symlinked directory {root}")
+                continue
+            caches.extend(entry for name in names if not (entry := root / name).is_symlink() and entry.is_dir())
+        if not caches:
+            return
+        # Respect both Cargo's download and mutation locks: cache source files can be in use by a build.
+        with (file_lock(cargo_home / ".package-cache", blocking=False),
+              file_lock(cargo_home / ".package-cache-mutate", blocking=False)):
+            for entry in caches:
+                try:
+                    if not entry.parent.is_symlink() and not entry.is_symlink() and remove_path_safe(entry):
+                        actions.append(f"cleaned Cargo cache {entry.relative_to(cargo_home)}")
+                except OSError as exc:
+                    warnings.append(f"could not clean Cargo cache in {entry}: {exc}")
+    except (OSError, RuntimeError, ValueError) as exc:
+        warnings.append(f"could not clean Cargo cache in {cargo_home}: {exc}")
+
+
+def run_phase(profile: Any, *, dry_run: bool, runner: Runner | None = None,
+              offline: bool | None = None) -> PhaseResult:
+    """Sync stable Rust and declared crates, then discard managed Cargo download caches when online."""
     ctx = machine_context(profile, runner=runner, dry_run=dry_run)
     actions: list[str] = []
     warnings: list[str] = []
@@ -89,6 +119,8 @@ def run_phase(profile: Any, *, dry_run: bool, runner: Runner | None = None) -> P
                 result = ctx.runner([cargo, "uninstall", "--root", root, crate], env=_env(ctx), capture=True, timeout=600)
                 if not succeeded(result):
                     warnings.append(f"cargo uninstall {crate} failed: {describe_failure(result)}")
+        if not dry_run and not warnings and not offline_requested(profile, offline):
+            _clean_cargo_cache(ctx, actions, warnings)
     except (ToolchainError, OSError) as exc:
         return PhaseResult(name="rust", status="failed", message=str(exc), actions=tuple(actions),
                            warnings=tuple(warnings), exit_code=1)

@@ -78,12 +78,13 @@ services:
       - "--once"
       - "--"
       - "{local_bin}/mpclaude-session-slim"
+      - "--scheduled"
     environment_variables:
       HOME: "{home}"
       LANG: en_US.UTF-8
       PATH: "{local_bin}:{brew_prefix}/bin:{brew_prefix}/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
       MACTRL_STATE_DIR: "{state_dir}"
-    start_interval: 21600
+    start_interval: 7200
     process_type: Background
     stdout_path: "{home}/Library/Logs/mactrl-session-slim.log"
     stderr_path: "{home}/Library/Logs/mactrl-session-slim.log"

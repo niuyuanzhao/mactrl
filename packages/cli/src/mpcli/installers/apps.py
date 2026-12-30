@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from pathlib import Path
 import re
+import time
 from typing import Annotated, Any, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -201,7 +202,7 @@ def run_sourceforge_apps_phase(profile: Any, *, dry_run: bool, runner: Runner | 
 
 def run_pake_phase(profile: Any, *, dry_run: bool, runner: Runner | None = None,
                    sync_toolchains: bool = False) -> PhaseResult:
-    """Rebuild Pake apps whose signature changed; report undeclared managed apps."""
+    """Rebuild changed Pake apps, prune obsolete build caches, and report undeclared installed apps."""
     from .pake import PakeApp, PakeBuilder, pake_env, signature, tool_version
 
     from mpcli.toolchains import find_tool
@@ -233,8 +234,10 @@ def run_pake_phase(profile: Any, *, dry_run: bool, runner: Runner | None = None,
     actions: list[str] = []
     warnings: list[str] = []
     failures: list[str] = []
-    for entry in declaration.apps:
-        app = PakeApp(entry.name, entry.url, entry.icon, entry.flags)
+    declared = [PakeApp(entry.name, entry.url, entry.icon, entry.flags) for entry in declaration.apps]
+    started_ns = time.time_ns()
+    built = False
+    for app in declared:
         sig = signature(app, rustc, pake_version)
         if not builder.needs_build(app, sig):
             continue
@@ -248,10 +251,18 @@ def run_pake_phase(profile: Any, *, dry_run: bool, runner: Runner | None = None,
             continue
         if outcome.status == "failed":
             failures.append(f"{app.name}: {outcome.detail}")
-        elif outcome.detail:
-            warnings.append(f"{app.name}: {outcome.detail}")
+        else:
+            built |= outcome.status == "built"
+            if outcome.detail:
+                warnings.append(f"{app.name}: {outcome.detail}")
+    if not failures:
+        removed, cleanup_warnings = builder.prune_stale_cache(
+            declared, ctx.npm_prefix, dry_run=dry_run, built_since_ns=started_ns if built else None,
+        )
+        actions.extend(removed)
+        warnings.extend(cleanup_warnings)
     warnings += [f"{apps_dir / name}.app is no longer declared; remove it and its record by hand"
-                 for name in builder.stale([entry.name for entry in declaration.apps])]
+                 for name in builder.stale([app.name for app in declared])]
     if failures:
         return PhaseResult(name="pake", status="failed", message="; ".join(failures), actions=tuple(actions),
                            warnings=tuple(warnings), exit_code=2)

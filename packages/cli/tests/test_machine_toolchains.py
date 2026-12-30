@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import sys
 
 import pytest
 
@@ -22,6 +23,8 @@ def home(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    monkeypatch.delenv("MACTRL_OFFLINE", raising=False)
     monkeypatch.setattr("mpcli.brew.find_brew", lambda: None)
     tools = {"uv": UV, "fnm": FNM, "rustup": RUSTUP}
     monkeypatch.setattr("mpcli.toolchains.find_tool", lambda ctx, name, *extra: tools.get(name))
@@ -62,9 +65,21 @@ def _uv(home, target, *, check_fails=False, clean_reply=0):
             .on(UV, "cache", "clean", "--quiet", reply=clean_reply).on(UV))
 
 
+def _pip_cache(home: Path) -> Path:
+    cache = home / ("Library/Caches/pip" if sys.platform == "darwin" else ".cache/pip")
+    (cache / "http-v2").mkdir(parents=True)
+    (cache / "http-v2" / "response").touch()
+    return cache
+
+
 def test_python_rolls_syncs_checks_links_then_prunes_and_cleans(tmp_path, home):
     _interpreter(home, "3.14.9")
     target = _interpreter(home, "3.15.2")
+    pip_cache = _pip_cache(home)
+    (pip_cache / "not-pip-owned").touch()
+    site_packages = target.parent.parent / "lib/python3.15/site-packages/pip"
+    site_packages.mkdir(parents=True)
+    (pip_cache / "wheels").symlink_to(site_packages, target_is_directory=True)
     # Real uv also creates minor-series symlinks (e.g. cpython-3.15-macos-aarch64-none -> 3.15.2);
     # installed_stable_versions must ignore symlinks and 2-part aliases so `uv python uninstall 3.15`
     # never deletes the just-installed 3.15.2 interpreter.
@@ -84,6 +99,9 @@ def test_python_rolls_syncs_checks_links_then_prunes_and_cleans(tmp_path, home):
     outcome = python.run_phase(profile, dry_run=False, runner=fake)
     assert outcome.status == "changed", outcome.message
     assert "cleaned uv cache" in outcome.actions
+    assert f"cleaned pip cache in {pip_cache}" in outcome.actions
+    assert not (pip_cache / "http-v2").exists()
+    assert (pip_cache / "not-pip-owned").is_file() and site_packages.is_dir() and target.is_file()
     order = [argv[1:3] for argv in fake.argvs() if argv[0] == UV]
     assert order == [["python", "list"], ["python", "install"], ["python", "find"], ["pip", "compile"],
                      ["pip", "sync"], ["python", "uninstall"], ["cache", "clean"]]
@@ -108,11 +126,13 @@ def test_python_refuses_to_downgrade(tmp_path, home):
 def test_python_import_check_failure_fails_and_keeps_old_versions(tmp_path, home):
     _interpreter(home, "3.14.9")
     target = _interpreter(home, "3.15.2")
+    pip_cache = _pip_cache(home)
     fake = _uv(home, target, check_fails=True)
     outcome = python.run_phase(make_profile(tmp_path, packages_dir=_packages(tmp_path)), dry_run=False, runner=fake)
     assert outcome.status == "failed" and "Import checks failed" in outcome.message
     assert not fake.ran(UV, "python", "uninstall")
     assert not fake.ran(UV, "cache")
+    assert (pip_cache / "http-v2" / "response").is_file()
 
 
 def test_python_missing_overrides_fails_loudly(tmp_path, home):
@@ -190,12 +210,18 @@ def test_npm_sync_never_prunes_with_an_empty_declaration(tmp_path, home):
     assert not any("uninstall" in argv for argv in fake.argvs()) and warnings
 
 
-def test_node_phase_links_lts_binaries_and_prunes_other_versions(tmp_path, home):
+def _node_lts(home: Path) -> Path:
     install = home / ".local" / "share" / "node" / "node-versions" / "v24.2.0" / "installation" / "bin"
     install.mkdir(parents=True)
     for name in ("node", "npm", "npx"):
         (install / name).write_text("#!/bin/sh\n")
         (install / name).chmod(0o755)
+    return install
+
+
+def test_node_phase_links_lts_binaries_and_prunes_other_versions(tmp_path, home):
+    install = _node_lts(home)
+    modules = _npm_prefix(home, "keep")
     fake = FakeRunner().on(FNM, "list", reply="* v22.1.0\n* v24.2.0 lts-latest\n").on(FNM)
     profile = make_profile(tmp_path, packages={"npm": []})
     outcome = node.run_phase(profile, dry_run=False, runner=fake)
@@ -203,6 +229,41 @@ def test_node_phase_links_lts_binaries_and_prunes_other_versions(tmp_path, home)
     assert os.readlink(home / ".local" / "bin" / "npm") == str(install / "npm")
     assert [FNM, "uninstall", "v22.1.0"] in fake.argvs()
     assert fake.calls[0].env["FNM_DIR"] == str(home / ".local" / "share" / "node")
+    assert fake.argvs()[-1] == [str(home / ".local/bin/npm"), "--prefix", str(modules.parent.parent),
+                               "cache", "clean", "--force"]
+    assert "cleaned npm cache" in outcome.actions and (modules / "keep/package.json").is_file()
+
+
+@pytest.mark.parametrize("mode", ["dry-run", "offline-arg", "offline-env", "sync-failure", "partial-failure",
+                                  "cleanup-failure", "spawn-error"])
+def test_node_cleanup_guards_and_nonfatal_errors(tmp_path, home, monkeypatch, mode):
+    _node_lts(home)
+    npm = str(home / ".local/bin/npm")
+    prefix = str(home / ".local/share/node/npm-global")
+    fake = FakeRunner().on(FNM, "list", reply="* v24.2.0 lts-latest\n")
+    if mode == "offline-env":
+        monkeypatch.setenv("MACTRL_OFFLINE", "1")
+    elif mode == "sync-failure":
+        fake.on(FNM, "install", reply=1)
+    elif mode == "partial-failure":
+        fake.on(npm, "--prefix", prefix, "outdated", reply=result([], returncode=1, stderr="network unavailable"))
+
+    def fail_clean(argv, _):
+        if mode == "spawn-error":
+            raise FileNotFoundError("npm unavailable")
+        return result(argv, returncode=1, stderr="npm unavailable")
+
+    fake.on(npm, "--prefix", prefix, "cache", "clean", reply=fail_clean)
+    outcome = node.run_phase(make_profile(tmp_path), dry_run=mode == "dry-run", runner=fake,
+                             offline=True if mode == "offline-arg" else None)
+    assert outcome.failed == (mode == "sync-failure")
+    assert "cleaned npm cache" not in outcome.actions
+    attempted = mode in {"cleanup-failure", "spawn-error"}
+    assert fake.ran(npm, "--prefix", prefix, "cache", "clean") is attempted
+    assert any("could not clean npm cache" in w and "npm unavailable" in w for w in outcome.warnings) is attempted
+
+
+_CARGO_DOWNLOADS = ("registry/cache", "registry/src", "git/checkouts", "git/db")
 
 
 def test_rust_phase_updates_stable_and_syncs_crates_under_the_managed_root(tmp_path, home, monkeypatch):
@@ -214,7 +275,11 @@ def test_rust_phase_updates_stable_and_syncs_crates_under_the_managed_root(tmp_p
     monkeypatch.setattr(rust, "_rustup_bin_dir", lambda ctx: shims)
     cargo = home / ".local" / "bin" / "cargo"
     cargo_root = home / ".local" / "share" / "rust" / "cargo"
-    cargo_root.mkdir(parents=True)
+    installed = (cargo_root / "bin/ripgrep", cargo_root / "registry/index/metadata",
+                 cargo_root.parent / "rustup/toolchains/stable/bin/rustc", home / ".cargo/registry/src/keep")
+    for file in installed + tuple(cargo_root / path / "cache-item" for path in _CARGO_DOWNLOADS):
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.touch()
     listing = "old-tool v1.0.0:\n    old-tool\n"
     fake = FakeRunner().on(str(cargo), "install", "--root", str(cargo_root), "--list", reply=listing).on(RUSTUP)
     profile = make_profile(tmp_path, packages={"cargo": ["ripgrep"]})
@@ -226,6 +291,48 @@ def test_rust_phase_updates_stable_and_syncs_crates_under_the_managed_root(tmp_p
     assert [str(cargo), "uninstall", "--root", str(cargo_root), "old-tool"] in fake.argvs()
     env = fake.calls[0].env
     assert env["CARGO_HOME"] == str(cargo_root) and env["RUSTUP_HOME"].endswith(".local/share/rust/rustup")
+    assert all(f"cleaned Cargo cache {path}" in outcome.actions for path in _CARGO_DOWNLOADS)
+    assert all(not (cargo_root / path).exists() for path in _CARGO_DOWNLOADS)
+    assert all(path.is_file() for path in installed)
+
+
+@pytest.mark.parametrize("mode", ["dry-run", "offline-arg", "offline-env", "sync-failure", "cleanup-failure",
+                                  "symlink", "lock-contention"])
+def test_cargo_cleanup_guards_and_nonfatal_errors(tmp_path, home, monkeypatch, mode):
+    cargo_root = home / ".local/share/rust/cargo"
+    cache = cargo_root / "registry/cache"
+    if mode == "symlink":
+        outside = tmp_path / "outside"
+        (outside / "cache").mkdir(parents=True)
+        cargo_root.mkdir(parents=True)
+        (cargo_root / "registry").symlink_to(outside, target_is_directory=True)
+    else:
+        cache.mkdir(parents=True)
+    (cache / "keep").touch()
+    if mode == "offline-env":
+        monkeypatch.setenv("MACTRL_OFFLINE", "1")
+    if mode == "cleanup-failure":
+        def fail_clean(path):
+            raise PermissionError("cache unavailable")
+
+        monkeypatch.setattr(rust, "remove_path_safe", fail_clean)
+    fake = FakeRunner().on(RUSTUP, "update", reply=1 if mode == "sync-failure" else 0)
+
+    def sync():
+        return rust.run_phase(make_profile(tmp_path), dry_run=mode == "dry-run", runner=fake,
+                              offline=True if mode == "offline-arg" else None)
+
+    if mode == "lock-contention":
+        with rust.file_lock(cargo_root / ".package-cache-mutate"):
+            outcome = sync()
+    else:
+        outcome = sync()
+    assert outcome.failed == (mode == "sync-failure")
+    assert (cache / "keep").is_file()
+    assert not any("cleaned Cargo cache" in action for action in outcome.actions)
+    assert any("could not clean Cargo cache" in w for w in outcome.warnings) is (
+        mode in {"cleanup-failure", "symlink", "lock-contention"}
+    )
 
 
 def test_python_inventory_uses_overrides_without_downloading(tmp_path, home):
@@ -302,6 +409,7 @@ def test_python_defers_uninstall_of_previous_active_and_live_referenced_versions
 def test_python_offline_uses_installed_cpython_without_remote_list_or_cache_clean(tmp_path, home):
     """D-13: offline mode skips `uv python list --only-downloads` and passes `--offline` without `uv cache clean`."""
     installed_py = _interpreter(home, "3.15.2")
+    pip_cache = _pip_cache(home)
     fake = (
         FakeRunner(strict=True)
         .on(UV, "python", "find", reply=str(installed_py) + "\n")
@@ -316,7 +424,8 @@ def test_python_offline_uses_installed_cpython_without_remote_list_or_cache_clea
     assert not fake.ran(UV, "python", "list")
     assert not fake.ran(UV, "python", "install")
     assert not fake.ran(UV, "cache")
-    assert not any("uv cache" in action for action in outcome.actions)
+    assert not any("cache" in action for action in outcome.actions)
+    assert (pip_cache / "http-v2" / "response").is_file()
     compile_argv = next(argv for argv in fake.argvs() if argv[1:3] == ["pip", "compile"])
     sync_argv = next(argv for argv in fake.argvs() if argv[1:3] == ["pip", "sync"])
     assert "--offline" in compile_argv and "--offline" in sync_argv
@@ -342,18 +451,53 @@ def test_python_cache_clean_failure_warns_after_sync(tmp_path, home, spawn_error
 
 def test_python_online_can_skip_cache_clean(tmp_path, home):
     target = _interpreter(home, "3.15.2")
+    pip_cache = _pip_cache(home)
     fake = _uv(home, target)
     outcome = python.run_phase(
         make_profile(tmp_path, packages_dir=_packages(tmp_path)), dry_run=False, runner=fake, prune_cache=False,
     )
     assert outcome.status == "changed" and fake.ran(UV, "pip", "sync")
     assert not fake.ran(UV, "cache")
-    assert not any("uv cache" in action for action in outcome.actions)
+    assert not any("cache" in action for action in outcome.actions)
+    assert (pip_cache / "http-v2" / "response").is_file()
+
+
+def test_python_xdg_pip_cache_failure_warns_without_failing_sync(tmp_path, home, monkeypatch):
+    xdg = tmp_path / "cache-root"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(xdg))
+    for name in ("http-v2", "wheels"):
+        (xdg / "pip" / name).mkdir(parents=True)
+    target = _interpreter(home, "3.15.2")
+    original = python.remove_path_safe
+
+    def cleanup(path):
+        if path.name == "http-v2":
+            raise PermissionError("pip cache unavailable")
+        return original(path)
+
+    monkeypatch.setattr(python, "remove_path_safe", cleanup)
+    outcome = python.run_phase(make_profile(tmp_path, packages_dir=_packages(tmp_path)), dry_run=False,
+                               runner=_uv(home, target))
+    assert outcome.status == "changed" and "cleaned uv cache" in outcome.actions
+    assert any("could not clean pip cache" in w and "pip cache unavailable" in w for w in outcome.warnings)
+    assert (xdg / "pip/http-v2").is_dir() and not (xdg / "pip/wheels").exists()
+
+
+def test_python_never_treats_site_packages_as_pip_cache(tmp_path, home, monkeypatch):
+    target = _interpreter(home, "3.15.2")
+    site_packages = target.parent.parent / "lib/python3.15/site-packages"
+    (site_packages / "pip/wheels").mkdir(parents=True)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(site_packages))
+    outcome = python.run_phase(make_profile(tmp_path, packages_dir=_packages(tmp_path)), dry_run=False,
+                               runner=_uv(home, target))
+    assert outcome.status == "changed" and (site_packages / "pip/wheels").is_dir()
+    assert any("unsafe cache path" in w for w in outcome.warnings)
 
 
 @pytest.mark.parametrize(("offline", "prune_cache", "planned"), [(False, True, True), (True, True, False), (False, False, False)])
 def test_python_dry_run_only_plans_enabled_online_cache_clean(tmp_path, home, offline, prune_cache, planned):
     _interpreter(home, "3.15.2")
+    pip_cache = _pip_cache(home)
     fake = FakeRunner(strict=True).on(UV, "python", "list", reply=LIST)
     outcome = python.run_phase(
         make_profile(tmp_path, packages_dir=_packages(tmp_path)), dry_run=True, runner=fake,
@@ -361,6 +505,8 @@ def test_python_dry_run_only_plans_enabled_online_cache_clean(tmp_path, home, of
     )
     assert outcome.status == "changed"
     assert ("clean uv cache" in outcome.actions) is planned
+    assert (f"clean pip cache in {pip_cache}" in outcome.actions) is planned
+    assert (pip_cache / "http-v2" / "response").is_file()
     assert not fake.ran(UV, "cache")
     assert not (home / ".local" / "bin").exists()
 

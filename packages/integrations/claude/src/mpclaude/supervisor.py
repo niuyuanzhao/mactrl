@@ -9,15 +9,12 @@ so a pinned or leased release is never removed.
 
 from __future__ import annotations
 
-import ctypes
 import fcntl
 import hashlib
 import os
 import re
-import secrets
 import shutil
 import stat
-import sys
 import tempfile
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
@@ -25,8 +22,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
-from mpcore.fs import _lock_path_for, file_lock
+from mpcore.fs import DigestMismatchError, _lock_path_for, clone_file_atomic, file_lock
 from mpcore.process import ProcessResult, run_argv
+from mpcore.scoped_fs import open_scoped_regular
 
 _RELEASE_VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
 RELEASE_NAME = "claude"
@@ -93,56 +91,6 @@ def lease(release: Path | str) -> ExitStack | None:
     return None
 
 
-def _try_clone_fd(src_fd: int, staged: Path) -> bool:
-    """Create a same-volume APFS copy-on-write clone of ``src_fd`` at absent ``staged`` on macOS."""
-    if sys.platform != "darwin":
-        return False
-    try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        clone_fn = libc.fclonefileat
-        clone_fn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
-        clone_fn.restype = ctypes.c_int
-    except (OSError, AttributeError):
-        return False
-    dir_fd = os.open(staged.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        return clone_fn(src_fd, dir_fd, os.fsencode(staged.name), 0) == 0
-    finally:
-        os.close(dir_fd)
-
-
-def _publish_release_file(source: BinaryIO, target: Path, digest: str) -> None:
-    """Publish ``source`` into ``target`` (0700) via APFS COW clone when possible, else streaming copy."""
-    staged = target.parent / f".{target.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
-    try:
-        cloned = _try_clone_fd(source.fileno(), staged)
-        if not cloned:
-            source.seek(0)
-            fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o700)
-            with os.fdopen(fd, "wb") as dst:
-                shutil.copyfileobj(source, dst)
-                dst.flush()
-                os.fsync(dst.fileno())
-        with staged.open("rb") as verify:
-            if hashlib.file_digest(verify, "sha256").hexdigest() != digest:
-                raise ReleaseError("pinned_binary_changed")
-            os.fchmod(verify.fileno(), 0o700)
-            if cloned:
-                os.fsync(verify.fileno())
-        os.replace(staged, target)
-        dir_fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    except BaseException:
-        try:
-            staged.unlink()
-        except OSError:
-            pass
-        raise
-
-
 def pin_release(source: Path | str, root: Path | str, *, version_of: Callable[[Path], str]) -> PinnedRelease:
     """Clone or copy a release into ``root/versions`` once and verify the copy reports the same version.
 
@@ -156,7 +104,7 @@ def pin_release(source: Path | str, root: Path | str, *, version_of: Callable[[P
     version = version_of(path)
     if not _RELEASE_VERSION_RE.fullmatch(version):
         raise ReleaseError("version_unrecognized")
-    with path.open("rb") as handle:
+    with os.fdopen(open_scoped_regular(path), "rb") as handle:
         digest = hashlib.file_digest(handle, "sha256").hexdigest()
         directory = Path(root) / "versions" / f"{version}-{digest[:16]}"
         target = directory / RELEASE_NAME
@@ -169,7 +117,11 @@ def pin_release(source: Path | str, root: Path | str, *, version_of: Callable[[P
                     if hashlib.file_digest(existing, "sha256").hexdigest() != digest:
                         raise ReleaseError("pinned_binary_changed")
             else:
-                _publish_release_file(handle, target, digest)
+                try:
+                    clone_file_atomic(handle.fileno(), directory.resolve(strict=True) / target.name,
+                                      file_mode=0o700, expected_digest=digest)
+                except DigestMismatchError as exc:
+                    raise ReleaseError("pinned_binary_changed") from exc
     if version_of(target) != version:
         raise ReleaseError("pinned_version_mismatch")
     return PinnedRelease(binary=target, version=version, digest=digest)

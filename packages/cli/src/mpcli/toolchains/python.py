@@ -19,7 +19,7 @@ from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
-from mpcore.fs import write_file_locked
+from mpcore.fs import remove_path_safe, write_file_locked
 from mpcore.process import LSOF, parse_text_files, text_files_argv
 from mpcore.paths import ASSETS_ENTRY_POINT_GROUP, assets_root, brew_prefix, package_assets_dir, stable_path
 from mpcli.machine import MachineConfigError, MachineContext, machine_context, offline_requested, read_text_list
@@ -807,6 +807,40 @@ def _stage_readonly_file_reqs(reqs: Sequence[str], staging_dir: Path) -> list[st
     return staged
 
 
+def _pip_cache_dirs(home: Path) -> tuple[Path, ...]:
+    default = home / ("Library/Caches" if sys.platform == "darwin" else ".cache")
+    xdg = Path(os.environ.get("XDG_CACHE_HOME", ""))
+    roots = (default, xdg) if sys.platform == "darwin" and xdg.is_absolute() else (
+        xdg if xdg.is_absolute() else default,
+    )
+    return tuple(dict.fromkeys(root / "pip" for root in roots))
+
+
+def _clean_pip_cache(home: Path, actions: list[str], warnings: list[str], *, dry_run: bool) -> None:
+    for cache in _pip_cache_dirs(home):
+        try:
+            # Do not follow redirected cache directories or arbitrary PIP_CACHE_DIR overrides.
+            expected = home.resolve() / cache.relative_to(home) if cache.is_relative_to(home) else cache
+            resolved = cache.resolve()
+            package_dirs = {part.casefold() for part in resolved.parts}
+            if resolved != expected or {"site-packages", "dist-packages"} & package_dirs:
+                warnings.append(f"could not clean pip cache: unsafe cache path {cache}")
+                continue
+            cleaned = False
+            for name in ("http-v2", "http", "wheels", "selfcheck"):
+                # Limit removal to pip-owned cache entries, not the entire configured cache root.
+                entry = cache / name
+                try:
+                    if not entry.is_symlink() and entry.is_dir():
+                        cleaned |= dry_run or remove_path_safe(entry)
+                except OSError as exc:
+                    warnings.append(f"could not clean pip cache in {entry}: {exc}")
+            if cleaned:
+                actions.append(f"{'clean' if dry_run else 'cleaned'} pip cache in {cache}")
+        except (OSError, RuntimeError) as exc:
+            warnings.append(f"could not clean pip cache in {cache}: {exc}")
+
+
 def run_phase(
     profile: Any,
     *,
@@ -815,7 +849,7 @@ def run_phase(
     offline: bool | None = None,
     prune_cache: bool = True,
 ) -> PhaseResult:
-    """Roll CPython, exact-sync and verify packages, switch links, then prune unused versions and clean the online uv cache."""
+    """Roll and verify CPython, switch links, prune unused versions, and clean uv and pip caches online."""
     from mpcli.plugins import (
         clear_pending_pruned_ownership,
         merge_python_checks,
@@ -904,6 +938,7 @@ def run_phase(
                 actions += [f"relink {name} (retired legacy link)" for name in planned_takeovers]
             if clean_cache:
                 actions.append("clean uv cache")
+                _clean_pip_cache(ctx.home, actions, warnings, dry_run=True)
             return PhaseResult(name="python", status="changed", actions=tuple(actions), warnings=tuple(warnings))
         if not offline_mode:
             # Install the versioned interpreter without flipping ~/.local/bin/python{,3} before checks pass.
@@ -1028,6 +1063,7 @@ def run_phase(
                 warnings.append(f"could not clean uv cache: {exc}")
             else:
                 actions.append("cleaned uv cache")
+            _clean_pip_cache(ctx.home, actions, warnings, dry_run=False)
     except (MachineConfigError, ToolchainError, OSError, ValueError) as exc:
         return PhaseResult(
             name="python", status="failed", message=str(exc),

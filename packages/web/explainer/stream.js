@@ -7,7 +7,7 @@ import {
   contextRefLabels, explainAssetUrl, explainRoutes, failedTurnKey, firstLine, hashText, normalizeNativeBlocks,
   resultDetail,
 } from './wire.js';
-import { isUnfinishedAnswer, mountTurnSurface, turnVersions } from './surface.js';
+import { isUnfinishedAnswer, mountTurnSurface, renderCompactDivider, turnVersions } from './surface.js';
 import { mountLazyDetails } from './transcript.js';
 
 /** Create the continuous Chat stream view with keyed reconciliation and live block patching. */
@@ -57,7 +57,7 @@ export function createStreamView({ controller, api = controller.api, kit, md, tr
   function eventFingerprint(ev, hasNewer) {
     const foc = focusClass([ev.id]);
     if (ev.role === 'topic_divider') return `td|${ev.id || ''}|${hashText(ev.text)}|${ev.source_label || ''}|${ev.source_title || ''}`;
-    if (ev.role === 'compaction_boundary') return `cb|${ev.id || ''}|${ev.compacted_turns || 0}|${ev.pre_tokens || 0}|${hashText(ev.summary)}`;
+    if (ev.role === 'compaction_boundary') return `cb|${ev.id || ''}`;
     if (ev.role === 'user') return `u|${userFingerprint(ev)}`;
     if (ev.role === 'assistant') {
       const retryKey = ev.turn_id || ev.reply_to_event_id || ev.id || '';
@@ -447,13 +447,7 @@ export function createStreamView({ controller, api = controller.api, kit, md, tr
       div.appendChild(kit.el('span', '', ev.text || ev.source_label || ev.source_title || T.newSource));
       return div;
     }
-    if (ev.role === 'compaction_boundary') {
-      const det = kit.el('details', 'ex-divider');
-      det.dataset.evId = ev.id || '';
-      det.appendChild(kit.el('summary', '', T.compacted(ev.compacted_turns || 0, ev.pre_tokens ? Math.round(ev.pre_tokens / 1000) : 0)));
-      if (ev.summary) det.appendChild(kit.el('div', 'cc-sub', ev.summary));
-      return det;
-    }
+    if (ev.role === 'compaction_boundary') return renderCompactDivider(kit, ev);
     if (ev.role === 'user') return renderUser(ev);
     if (ev.role === 'assistant') return renderAssistant(ev, { hasNewer });
     const turn = kit.el('section', `cc-turn cc-sys${focusClass([ev.id])}`);

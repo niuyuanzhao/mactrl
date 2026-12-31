@@ -253,6 +253,13 @@ def _main_leaf_uuid(
             uid = row["uuid"]
             if not leaf or _has_ancestor(by_uuid, uid, leaf):
                 return uid
+    # A last-prompt hint can still point at the answer preceding a terminal cut.
+    for idx in range(last_leaf_idx - 1, -1, -1):
+        row = rows[idx]
+        if row["uuid"] == leaf:
+            break
+        if _is_compact_boundary(row) and _has_ancestor(by_uuid, row["uuid"], leaf):
+            return row["uuid"]
     return leaf
 
 
@@ -300,6 +307,8 @@ def _project_native_uncached(jsonl_path: str) -> dict[str, Any]:
     compact_boundaries: list[str] = []
     cur_turn: dict[str, Any] | None = None
     cur_seen_msg_ids: set[str] = set()
+    compact_positions: list[tuple[str, int]] = []
+    before_answer: list[int] = []
     pending_compact_before = False
 
     for node in _load_full_nodes(jsonl_path, chain):
@@ -307,6 +316,9 @@ def _project_native_uncached(jsonl_path: str) -> dict[str, Any]:
             cb_uid = _clean_str(node.get("uuid")).strip()
             if cb_uid:
                 compact_boundaries.append(cb_uid)
+                if cur_turn is not None and not cur_turn["assistant_blocks"]:
+                    before_answer.append(len(compact_positions))
+                compact_positions.append((cb_uid, len(turns)))
             pending_compact_before = True
             continue
         rtype = node.get("type")
@@ -348,6 +360,7 @@ def _project_native_uncached(jsonl_path: str) -> dict[str, Any]:
                 "compact_before": pending_compact_before,
             }
             pending_compact_before = False
+            before_answer.clear()
             cur_seen_msg_ids = set()
             turns.append(cur_turn)
         else:
@@ -367,6 +380,14 @@ def _project_native_uncached(jsonl_path: str) -> dict[str, Any]:
                 pending_compact_before = False
                 cur_seen_msg_ids = set()
                 turns.append(cur_turn)
+            if before_answer:
+                # Automatic compaction can happen after the native user row, before its answer.
+                for index in before_answer:
+                    cut, position = compact_positions[index]
+                    compact_positions[index] = (cut, position - 1)
+                cur_turn["compact_before"] = True
+                pending_compact_before = False
+                before_answer.clear()
             if uid:
                 cur_turn["assistant_uuid"] = uid
                 if uid not in cur_turn["assistant_uuids"]:
@@ -390,12 +411,13 @@ def _project_native_uncached(jsonl_path: str) -> dict[str, Any]:
         "session_id": session_id,
         "leaf_uuid": leaf_uuid,
         "compact_boundaries": compact_boundaries,
+        "compact_positions": compact_positions,
         "turns": turns,
     }
 
 
 def project_native_jsonl(jsonl_path: Path | str) -> dict[str, Any]:
-    """Project a native Claude Code JSONL file along its active main chain (mtime/size cached)."""
+    """Project the native main chain, with cuts indexed before a turn or at ``len(turns)``."""
     path_str = os.fspath(jsonl_path)
     try:
         st = os.stat(path_str)

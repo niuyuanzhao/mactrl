@@ -92,8 +92,14 @@ for raw in sys.stdin:
     u_uid = f"u-{session_id[:6]}-{turn_seq}-{tag}"
     a_uid = f"a-{session_id[:6]}-{turn_seq}-{tag}"
     emit({"type": "user", "isReplay": True, "uuid": u_uid, "message": {"role": "user", "content": text}})
-    if "EMIT_COMPACT" in text:
-        emit({"type": "system", "subtype": "compact_boundary", "compact_metadata": {"trigger": "auto"}})
+    manual_compact = text == "/compact"
+    cb_uid = f"cb-{turn_seq}-{tag}"
+    if "EMIT_COMPACT" in text or manual_compact:
+        emit({"type": "system", "subtype": "status", "status": "compacting"})
+        emit({"type": "system", "subtype": "compact_boundary", "uuid": cb_uid,
+              "compact_metadata": {"trigger": "manual" if manual_compact else "auto"}})
+        if manual_compact:
+            time.sleep(0.15)
     emit({"type": "stream_event", "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}})
     reply = "Reply: " + text.rsplit("Question: ", 1)[-1]
     emit({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": reply}}})
@@ -117,7 +123,6 @@ for raw in sys.stdin:
                             prev = obj["uuid"]
         with open(jpath, "a", encoding="utf-8") as jf:
             if "EMIT_COMPACT" in text:
-                cb_uid = f"cb-{turn_seq}-{tag}"
                 jf.write(json.dumps({"type": "system", "subtype": "compact_boundary", "uuid": cb_uid,
                                      "parentUuid": None, "logicalParentUuid": prev, "sessionId": session_id}) + "\n")
                 prev = cb_uid
@@ -125,6 +130,9 @@ for raw in sys.stdin:
                                  "message": {"role": "user", "content": text}}) + "\n")
             jf.write(json.dumps({"type": "assistant", "uuid": a_uid, "parentUuid": u_uid, "sessionId": session_id,
                                  "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]}}) + "\n")
+            if manual_compact:
+                jf.write(json.dumps({"type": "system", "subtype": "compact_boundary", "uuid": cb_uid,
+                                     "parentUuid": None, "logicalParentUuid": a_uid, "sessionId": session_id}) + "\n")
     emit({"type": "result", "subtype": "success", "is_error": False, "result": reply, "session_id": session_id})
 '''
 
@@ -246,6 +254,63 @@ def test_s03_no_prompt_duplication_fork_retry_restart_resume_and_compact_before(
     proj = project_native_jsonl(jpath)
     assert len(proj["turns"]) >= 2
     assert proj["turns"][1]["compact_before"] is True
+
+
+@pytest.mark.parametrize(("eid", "question", "trigger"), [
+    ("main", "/compact", "manual"), ("compute", "EMIT_COMPACT", "auto"),
+])
+def test_completed_compaction_streams_over_ws_and_sse_and_reloads_once(
+    tmp_path: Path, eid: str, question: str, trigger: str,
+) -> None:
+    config, _, _ = _make_stub_env(tmp_path)
+    transcripts = TranscriptsBundle.from_workspace_config(config)
+    bundle = ExplainerBundle.from_workspace_config(config, transcript_port=transcripts.store)
+
+    async def exercise() -> None:
+        async with _serve(config, (transcripts, bundle)) as (http, base):
+            ws_url = base.replace("http://", "ws://", 1) + "/ws/explain"
+            ws = await websocket_connect(HTTPRequest(ws_url, headers={"Origin": next(iter(config.allowed_origins))}))
+            parser, queue = SseParser(), asyncio.Queue()
+
+            def receive(chunk: bytes) -> None:
+                for event in parser.feed(chunk):
+                    queue.put_nowait(json.loads(event.data))
+
+            sse = http.fetch(HTTPRequest(base + "/api/explain/watch", headers=_FETCH, streaming_callback=receive,
+                                         request_timeout=5), raise_error=False)
+            session = f"{base}/api/explain/session?eid={eid}"
+            try:
+                await asyncio.wait_for(queue.get(), 2)
+                code, _ = await _post(http, base + "/api/explain/ask", {"eid": eid, "question": "first", "turn_id": "first"})
+                assert code == 200
+                ask = asyncio.create_task(_post(http, base + "/api/explain/ask", {
+                    "eid": eid, "question": question, "turn_id": "second",
+                }))
+                async with asyncio.timeout(5):
+                    while (event := json.loads(await ws.read_message()))["type"] != "explain_compact":
+                        pass
+                    while (sse_event := await queue.get())["type"] != "explain_compact":
+                        pass
+                assert event["eid"] == eid and event["anchor_turn_id"] == "second"
+                assert event["after_turn"] == (trigger == "manual")
+                assert event["metadata"]["trigger"] == trigger
+                assert event["boundary"] == sse_event["boundary"]
+                code, result = await ask
+                assert code == 200 and result["ok"]
+                page = json.loads((await http.fetch(session, headers=_FETCH)).body)
+                boundary = event["boundary"]["id"]
+                expected = ["first:user", "first:assistant", "second:user", "second:assistant"]
+                expected.insert(4 if trigger == "manual" else 2, boundary)
+                assert [row["id"] for row in page["events"]] == expected
+            finally:
+                sse.cancel()
+                ws.close()
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        bundle.close()
+        transcripts.close()
 
 
 def test_p0_11_ask_hits_fast_path_resume_after_restart_with_failed_excluded_and_compact_turns(tmp_path: Path) -> None:

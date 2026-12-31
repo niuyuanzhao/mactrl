@@ -22,7 +22,7 @@ from mpcore.claude_settings import config_dir as claude_config_dir
 from mpcore.credentials import CredentialBroker, SecretRef
 from mpcore.fs import resolve_within_root, write_file_locked
 from mpcore.process import terminate_async_child
-from mpexplainer.native_jsonl import _context_input_usage, latest_context_tokens, session_jsonl_path
+from mpexplainer.native_jsonl import _context_input_usage, _is_compact_question, latest_context_tokens, session_jsonl_path
 from mpexplainer.settings import (
     EXPLAIN_TOOLS_SERVER_NAME, EXTERNAL_MCP_SERVER_NAME_RE, EXTERNAL_MCP_TOOL_NAME_RE,
     read_managed_settings_env, resolve_secret_env,
@@ -773,6 +773,7 @@ class _ActiveTurnState:
     user_uuid: str = ""
     assistant_uuid: str = ""
     compact_before: bool = False
+    manual_compact: bool = False
 
 
 class ClaudeExplainRuntime:
@@ -1166,11 +1167,13 @@ class ClaudeExplainRuntime:
                 resume_at_uuid=resume_at_uuid,
                 force_restart=force_restart,
             )
+            is_compact = isinstance(prompt, str) and _is_compact_question(prompt)
             self._turn = _ActiveTurnState(
                 turn_id=turn_id or f"turn-{uuid4().hex[:10]}",
                 allowed_transcript_sids=frozenset(allowed_transcript_sids),
                 allowed_peer_targets=frozenset(allowed_peer_targets),
                 compact_before=self._pending_compact_before,
+                manual_compact=is_compact,
             )
             self._pending_compact_before = False
             self._waiting_peer = ""
@@ -1179,7 +1182,6 @@ class ClaudeExplainRuntime:
             self._activities.clear()
             self._activity_by_id.clear()
             self._turn_started_at = time.time()
-            is_compact = isinstance(prompt, str) and prompt.strip().lower().startswith("/compact")
             self._phase = "compacting" if is_compact else "thinking"
             self._phase_label = _PHASE_LABELS[self._phase]
             self._phase_detail = f"{self._config.model_alias} · {self._config.effort}"
@@ -2027,7 +2029,15 @@ class ClaudeExplainRuntime:
             else:
                 self._pending_compact_before = True
             self._record_activity("compact", "compact", "Context compacted", "Compact boundary established", status="done")
-            self._emit("explain_compact", {"session_id": self._session_id, "metadata": frame.get("compact_metadata") or {}})
+            active = self.is_busy() or self._followup_active
+            self._emit("explain_compact", {
+                "session_id": self._session_id,
+                "uuid": str(frame.get("uuid") or uuid4()),
+                "ts": time.time(),
+                "anchor_turn_id": self._turn.turn_id if active else "",
+                "after_turn": active and (self._turn.manual_compact or bool(self._turn.blocks)),
+                "metadata": frame.get("compact_metadata") or {},
+            })
             self._emit("explain_runtime_status", {"status": self.status_snapshot()})
             return
 

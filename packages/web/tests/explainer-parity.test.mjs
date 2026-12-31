@@ -458,6 +458,62 @@ test('paging prepends older history without duplicates and the view keeps the re
   ctrl.close();
 });
 
+test('Chat renders paged and live compaction boundaries as actionless dividers', async (t) => {
+  const watch = watchRecorder();
+  const early = { id: 'compact:early', role: 'compaction_boundary', ts: 2 };
+  const terminal = { id: 'compact:terminal', role: 'compaction_boundary', ts: 4 };
+  const row = (turn_id, role, ts) => ({ id: `${turn_id}:${role}`, turn_id, role, ts, text: `${turn_id} ${role}` });
+  const newest = [row('new', 'user', 3), row('new', 'assistant', 4)];
+  let releasePage;
+  let holdPage = false;
+  const { api, requests } = recordingApi({
+    '/api/explain/session': async ({ path }) => {
+      if (holdPage) await new Promise((resolve) => { releasePage = resolve; });
+      return jsonResponse(path.includes('offset=0')
+        ? { events: [row('first', 'user', 1), row('first', 'assistant', 1), early, row('old', 'user', 2), row('old', 'assistant', 2)], offset: 0, total: 6 }
+        : { events: newest, offset: 4, total: 6, has_more_before: true });
+    },
+    'POST /api/explain/ask': { job: job('manual-compact', 'running') },
+  });
+  const doc = createFakeDocument(), container = doc.createElement('div');
+  doc.body.appendChild(container);
+  let view;
+  const ctrl = createExplainerController({ api, watchFactory: watch.factory, onStateChange: (s) => view?.render(s) });
+  view = mountExplainerView({ container, controller: ctrl, document: doc, window: null });
+  t.after(() => { view.dispose(); ctrl.close(); });
+  await ctrl.refresh();
+  await ctrl.loadOlder();
+  const stream = view.elements.stream;
+  const ids = () => [...stream.querySelectorAll('[data-ev-id]')].map((node) => node.dataset.evId);
+  assert.deepEqual(ids(), ['first:user', 'first:assistant', early.id, 'old:user', 'old:assistant', 'new:user', 'new:assistant']);
+  const [source] = watch.sources;
+  source.emit('open');
+  container.querySelector('.ex-compact-btn').click();
+  await settle();
+  assert.equal(requests.find((r) => r.method === 'POST' && r.path === '/api/explain/ask').body.question, '/compact');
+  holdPage = true;
+  source.emit('message', frame({ type: 'explain_stream_refresh', reason: 'turn_started' }));
+  const sessionReads = () => requests.filter((r) => r.path.startsWith('/api/explain/session')).length;
+  const readsBefore = sessionReads();
+  const complete = { type: 'explain_compact', eid: 'main', boundary: terminal, anchor_turn_id: 'new', after_turn: true };
+  source.emit('message', frame({ type: 'explain_runtime_status', status: { phase: 'compacting' } }));
+  assert.equal(stream.querySelectorAll('.ex-compact-divider').length, 1, 'a start/status frame is not a completed compaction');
+  source.emit('message', frame(complete));
+  source.emit('message', frame(complete));
+  assert.equal(ids().at(-1), terminal.id);
+  assert.equal(sessionReads(), readsBefore, 'completion is rendered directly from the watch frame');
+  const dividers = [...stream.querySelectorAll('.ex-compact-divider')];
+  assert.deepEqual(dividers.map((node) => node.textContent), ['compacted', 'compacted']);
+  for (const node of dividers) {
+    assert.equal(node.querySelectorAll('button, details, [data-action]').length, 0);
+    assert.equal(node.classList.contains('cc-turn'), false);
+  }
+  releasePage();
+  await settle();
+  assert.equal(stream.querySelectorAll('.ex-compact-divider').length, 1);
+  assert.equal(ids().at(-1), terminal.id, 'an older in-flight page cannot erase the newly rendered divider');
+});
+
 test('scroller: following vs reading, anchor-preserving prepend, beforeHide/afterShow restore', () => {
   const vp = { scrollTop: 600, clientHeight: 400, scrollHeight: 1000 };
   let anchors = [{ id: 'a', top: -50, bottom: 10 }, { id: 'b', top: 10, bottom: 200 }];

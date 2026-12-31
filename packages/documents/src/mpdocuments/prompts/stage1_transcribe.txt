@@ -14,6 +14,8 @@ RULES:
   never skip, never merge two units.
 - Use Markdown: #/##/### headings, - lists, | | tables, **bold**.
   A table on the page MUST come out as a Markdown table, one row per line.
+- Never wrap the output or a table in code fences, including ```markdown.
+  Fences are only for actual pseudocode and source code.
 - A table and its caption ("Table 2: ...") are ONE block: put the caption
   line(s) where the page prints them, directly above or below the
   Markdown table, inside the same block. Never leave a table caption as a

@@ -139,6 +139,7 @@ export function createExplainerController({
   let closed = false;
   let streamNeedsSync = false;
   let streamSeq = 0;
+  let recentCompacts = [];
   let searchSeq = 0;
   let syncRetryTimer = 0;
   let syncRetryMs = SYNC_RETRY_START_MS;
@@ -294,6 +295,7 @@ export function createExplainerController({
     const sSeq = isSearch ? ++searchSeq : 0;
     const stale = () => closed || (isFull && reqSeq !== streamSeq) || (isSearch && sSeq !== searchSeq);
     const jobsPromise = opts.skipJobs ? null : refreshJobs();
+    if (isFull) recentCompacts = [];
     const result = await api.getJson(sessionUrl({ eid, limit: opts.limit || PAGE_SIZE, offset: opts.offset, q: opts.q, around: opts.around }),
       { cache: 'no-store' });
     if (stale()) return { ok: false, reason: 'superseded' };
@@ -337,7 +339,9 @@ export function createExplainerController({
       hits = null;
     }
     events = Array.isArray(data.events) ? data.events : [];
-    total = Number.isInteger(data.total) ? data.total : events.length;
+    // A watch completion can arrive after the server took this page's snapshot.
+    for (const completion of recentCompacts) insertCompact(completion);
+    total = Number.isInteger(data.total) ? data.total : events.filter((ev) => ev.role !== 'compaction_boundary').length;
     offset = Number.isInteger(data.offset) ? data.offset : 0;
     hasMoreBefore = Boolean(data.has_more_before);
     focusEventId = opts.around || '';
@@ -406,7 +410,7 @@ export function createExplainerController({
     if (data.meta) meta = data.meta;
     const gone = new Set(data.event_ids);
     events = events.filter((ev) => !gone.has(ev.id));
-    total = Math.max(events.length, total - fresh);
+    total = Math.max(events.filter((ev) => ev.role !== 'compaction_boundary').length, total - fresh);
     hasMoreBefore = hasMoreBefore && offset > 0;
     if (hits !== null && searchQuery) void loadSession({ q: searchQuery, searchOnly: true });
     else notify({ kind: 'stream', stick: false, removedTurnId: data.turn_id || null });
@@ -705,10 +709,20 @@ export function createExplainerController({
           ? { ...user, context_excludable: true, context_turn_id: ev.id } : user));
       }
       events = [...events, ev];
-      total = Math.max(total + 1, events.length);
+      total = Math.max(total + 1, events.filter((ev) => ev.role !== 'compaction_boundary').length);
     }
     // New content follows only while pinned to the bottom; updates never move the reader.
     notify({ kind: 'stream', stick: msg.new_event ? undefined : false });
+  }
+
+  function insertCompact({ boundary, anchor_turn_id: turnId, after_turn: after }) {
+    if (events.some((ev) => ev.id === boundary.id)) return false;
+    const anchor = events.findIndex((ev) => ev.turn_id === turnId && ev.role === (after ? 'assistant' : 'user'));
+    const user = events.find((ev) => ev.turn_id === turnId && ev.role === 'user');
+    let at = anchor < 0 ? events.length : anchor + Number(Boolean(after));
+    if (after) while (events[at]?.role === 'compaction_boundary') at++;
+    events = [...events.slice(0, at), { ...boundary, ts: user?.ts ?? boundary.ts }, ...events.slice(at)];
+    return true;
   }
 
   function activeHub() {
@@ -756,6 +770,16 @@ export function createExplainerController({
         if (msg.reason === 'watch_sync') handleResync();
         else handleStreamRefresh(msg);
         break;
+      case 'explain_compact': {
+        const boundary = msg.boundary;
+        if (!boundary?.id || boundary.role !== 'compaction_boundary') {
+          handleStreamRefresh({ ...msg, reason: msg.type });
+          break;
+        }
+        if (!recentCompacts.some((completion) => completion.boundary.id === boundary.id)) recentCompacts.push(msg);
+        if (insertCompact(msg)) notify({ kind: 'stream' });
+        break;
+      }
       case 'explain_config':
         if (configWritesPending === 0 && msg && typeof msg === 'object') {
           const { type: _type, ...nextCfg } = msg;
@@ -770,7 +794,6 @@ export function createExplainerController({
       case 'explain_event_deleted':
       case 'explain_peer_reply_arrived':
       case 'explain_peer_followup_done':
-      case 'explain_compact':
         handleStreamRefresh({ ...msg, reason: msg.type });
         break;
       default:

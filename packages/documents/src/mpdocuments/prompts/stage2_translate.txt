@@ -16,6 +16,8 @@ RULES:
 - Preserve the Markdown structure of each block exactly: a heading stays a
   heading at the same level, a table stays a table with the same rows, a
   list stays a list. You are translating, not re-formatting.
+- Never wrap the reply or a table in code fences, including ```markdown.
+  Keep fences only where the source block already has them.
 - In tables, TRANSLATE the header row and any prose cells. Leave model
   names, numbers, units and citations as they are. A table whose header row
   is still English is wrong.

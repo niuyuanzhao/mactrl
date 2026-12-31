@@ -12,6 +12,7 @@ from collections.abc import Mapping
 import copy
 import json
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from mpexplainer.native_jsonl import project_native_jsonl, session_jsonl_path
@@ -19,29 +20,40 @@ from mpexplainer.native_jsonl import project_native_jsonl, session_jsonl_path
 FAILED_ATTEMPT_STATUSES = frozenset({"failed", "error", "canceled", "cancelled"})
 STREAM_TITLE = "Explanation stream"
 _COMPACT_CACHE_MAX = 256
-_COMPACT_BOUNDARY_CACHE: dict[tuple[str, int, int, int], frozenset[str]] = {}
+_NativeCompacts = tuple[dict[str, int], tuple[tuple[str, int], ...]]
+_COMPACT_BOUNDARY_CACHE: dict[tuple[str, int, int, int], _NativeCompacts] = {}
+_COMPACT_CACHE_LOCK = Lock()
 
 
-def _compact_uuids_for_session(sess_root: Path | str, explain_cwd: Path | str, sid: str) -> frozenset[str]:
+def _compacts_for_session(sess_root: Path | str, explain_cwd: Path | str, sid: str) -> _NativeCompacts:
     jp = session_jsonl_path(sess_root, explain_cwd, sid)
     if not jp:
-        return frozenset()
+        return {}, ()
     try:
         st = Path(jp).stat()
     except OSError:
-        return frozenset()
+        return {}, ()
     key = (str(jp), st.st_mtime_ns, st.st_size, st.st_ino)
-    cached = _COMPACT_BOUNDARY_CACHE.get(key)
+    with _COMPACT_CACHE_LOCK:
+        cached = _COMPACT_BOUNDARY_CACHE.get(key)
     if cached is not None:
         return cached
-    uuids = frozenset(
-        uid for t in project_native_jsonl(jp).get("turns") or [] if t.get("compact_before")
-        for uid in (str(t.get("user_uuid") or "").strip(), str(t.get("assistant_uuid") or "").strip()) if uid
-    )
-    if len(_COMPACT_BOUNDARY_CACHE) >= _COMPACT_CACHE_MAX:
-        _COMPACT_BOUNDARY_CACHE.pop(next(iter(_COMPACT_BOUNDARY_CACHE)))
-    _COMPACT_BOUNDARY_CACHE[key] = uuids
-    return uuids
+    projection = project_native_jsonl(jp)
+    positions = tuple(projection["compact_positions"])
+    anchors = {}
+    if positions:
+        anchors = {uid: idx for idx, t in enumerate(projection["turns"])
+                   for uid in (t["user_uuid"], *t["assistant_uuids"]) if uid}
+    result = anchors, positions
+    with _COMPACT_CACHE_LOCK:
+        if len(_COMPACT_BOUNDARY_CACHE) >= _COMPACT_CACHE_MAX:
+            _COMPACT_BOUNDARY_CACHE.pop(next(iter(_COMPACT_BOUNDARY_CACHE)))
+        _COMPACT_BOUNDARY_CACHE[key] = result
+    return result
+
+
+def _compact_event(uid: str, ts: float) -> dict[str, Any]:
+    return {"id": f"compact:{uid}", "role": "compaction_boundary", "ts": ts}
 
 
 def _active_attempt_of(record: dict[str, Any]) -> dict[str, Any]:
@@ -306,8 +318,9 @@ def project_stream(
     around: str = "",
     sess_root: Path | str | None = None,
     explain_cwd: Path | str | None = None,
+    live_compacts: tuple[dict[str, Any], ...] = (),
 ) -> dict[str, Any]:
-    """Return the legacy ``load_unified_stream`` payload (without ``runtime``/``runtime_state``).
+    """Return a stream page with decorative compactions outside the paging and search counts.
 
     ``left`` names turns of versions that are not shown (``rewind.py``); ``later`` counts them per attempt.
     """
@@ -374,32 +387,80 @@ def project_stream(
         if (dtid := str(d.get("turn_id") or "")) in page_tids:
             remediations.setdefault(dtid, []).append(remediation_proposal(d))
 
-    compact_by_sid: dict[str, frozenset[str]] = {}
-    pairs: dict[str, list[dict[str, Any]]] = {}
-
-    def _pair(tid: str, rec: dict[str, Any]) -> list[dict[str, Any]]:
-        if tid in pairs:
-            return pairs[tid]
-        compact_override: bool | None = None
-        if sess_root and explain_cwd:
+    # Give each boundary a single owner (the next visible question, or the previous
+    # answer for a terminal boundary). Decorative rows do not move existing offsets.
+    before: dict[str, list[dict[str, Any]]] = {}
+    after: dict[str, list[dict[str, Any]]] = {}
+    seen: set[str] = set()
+    turns_by_sid: dict[str, list[tuple[str, float, dict[str, Any]]]] = {}
+    if sess_root and explain_cwd:
+        for tid, ts, rec in live_turns:
             active = _active_attempt_of(rec)
-            sid = str(active.get("session_id") or "").strip()
-            if sid:
-                uuids = compact_by_sid.setdefault(sid, _compact_uuids_for_session(sess_root, explain_cwd, sid))
-                if uuids and (str(active.get("user_entry_uuid") or "").strip() in uuids
-                              or str(active.get("assistant_entry_uuid") or "").strip() in uuids):
-                    compact_override = True
-        pairs[tid] = turn_events(rec, excluded=tid in excluded, proposals=remediations.get(tid, []),
-                                 compact_before_override=compact_override, later=later)
-        return pairs[tid]
+            if sid := str(active.get("session_id") or "").strip():
+                turns_by_sid.setdefault(sid, []).append((tid, ts, active))
+        for sid, turns in turns_by_sid.items():
+            if not any(tid in page_tids for tid, _, _ in turns):
+                continue
+            anchors, compacts = _compacts_for_session(sess_root, explain_cwd, sid)
+            if not compacts:
+                continue
+            ordered = []
+            for tid, ts, active in turns:
+                pos = anchors.get(str(active.get("user_entry_uuid") or "").strip())
+                if pos is None:
+                    pos = anchors.get(str(active.get("assistant_entry_uuid") or "").strip())
+                if pos is not None:
+                    ordered.append((pos, tid, ts))
+            if not ordered:
+                continue
+            ordered.sort()
+            j = 0
+            for uid, pos in compacts:
+                if uid in seen:
+                    continue
+                seen.add(uid)
+                while j < len(ordered) and ordered[j][0] < pos:
+                    j += 1
+                trailing = j == len(ordered)
+                _, tid, ts = ordered[-1 if trailing else j]
+                (after if trailing else before).setdefault(tid, []).append(_compact_event(uid, ts))
 
-    page = [
-        note_event(it, excluded_turns=excluded) if k == "note" else _pair(t, it)[0 if k == "user" else 1]
-        for k, t, it in page_slots
-    ]
+    created_by_turn = {tid: ts for tid, ts, _ in live_turns}
+    unanchored = []
+    for compact in live_compacts:
+        uid, ts = compact["uuid"], compact["ts"]
+        if uid in seen:
+            continue
+        tid = compact.get("anchor_turn_id")
+        if tid in created_by_turn:
+            placement = after if compact.get("after_turn") else before
+            placement.setdefault(tid, []).append(_compact_event(uid, created_by_turn[tid]))
+        elif not tid and live_turns:
+            following = next(((t, created) for t, created, _ in live_turns if created > ts), None)
+            last_tid, last_ts, _ = live_turns[-1]
+            anchor, anchor_ts = following or (last_tid, last_ts)
+            (before if following else after).setdefault(anchor, []).append(_compact_event(uid, anchor_ts))
+        elif not total:
+            unanchored.append(_compact_event(uid, ts))
+
+    pairs: dict[str, list[dict[str, Any]]] = {}
+    page: list[dict[str, Any]] = unanchored
+    for kind, tid, item in page_slots:
+        if kind == "note":
+            page.append(note_event(item, excluded_turns=excluded))
+            continue
+        if tid not in pairs:
+            pairs[tid] = turn_events(item, excluded=tid in excluded, proposals=remediations.get(tid, []),
+                                     compact_before_override=True if tid in before else None, later=later)
+        if kind == "user":
+            page.extend(before.get(tid, ()))
+            page.append(pairs[tid][0])
+        else:
+            page.append(pairs[tid][1])
+            page.extend(after.get(tid, ()))
     return {
         "meta": {"eid": eid, "title": STREAM_TITLE if eid == "main" else eid, "message_count": total,
                  "native_turns_count": len(live_turns)},
         "events": page, "total": total, "native_turns_count": len(live_turns), "offset": start,
-        "has_more_before": start > 0, "has_more_after": start + len(page) < total, "hits": hits,
+        "has_more_before": start > 0, "has_more_after": start + len(page_slots) < total, "hits": hits,
     }

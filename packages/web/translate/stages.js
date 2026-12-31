@@ -52,18 +52,79 @@ export function parseEnBlocks(txt) {
 }
 
 const PAGE_NUMBER = /^\s*\d{1,4}\s*$/;
+const MARKDOWN_FENCE_INFO = /^(?:markdown|md|gfm)$/i;
+const ZH_SLOT_LINE = /^@@(\d+)$/m;
+
+function fenceLine(line) {
+  const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+  return m && (m[1][0] !== '`' || !m[2].includes('`'))
+    ? { mark: m[1], info: m[2].replace(/^[ \t]+|[ \t]+$/g, '') } : null;
+}
+
+// Use the math parser's opaque code ranges; only inspect the two delimiter lines.
+function* codeFences(value) {
+  if (!value.includes('```') && !value.includes('~~~')) return;
+  const text = value.replace(/\r\n/g, '\n');
+  for (const [start, end] of inspectMath(text).code) {
+    if (start && text[start - 1] !== '\n') continue;
+    const raw = text.slice(start, end).replace(/\n$/, '');
+    const first = raw.indexOf('\n');
+    const open = fenceLine(first < 0 ? raw : raw.slice(0, first));
+    if (!open) continue;
+    const last = raw.lastIndexOf('\n');
+    const close = last < 0 ? null : fenceLine(raw.slice(last + 1));
+    const closed = Boolean(close && !close.info && close.mark[0] === open.mark[0] && close.mark.length >= open.mark.length);
+    yield { info: open.info, start, end, closed, body: first < 0 ? '' : raw.slice(first + 1, closed ? last : undefined) };
+  }
+}
+
+// A plain fence is only a wrapper when a protocol marker is inside it. Require the actual
+// closing delimiter to be the last line, so separate code blocks cannot masquerade as one wrapper.
+function unwrapMarkdownFence(text, marker, prefix = '') {
+  const trimmed = text.replace(/\r\n/g, '\n').trim();
+  const lead = trimmed.startsWith(prefix) ? prefix : '';
+  const payload = trimmed.slice(lead.length).trimStart();
+  const open = fenceLine(payload.split('\n', 1)[0]);
+  if (!open || (open.info ? !MARKDOWN_FENCE_INFO.test(open.info) : !marker)) return text;
+  const fence = codeFences(payload).next().value;
+  if (!fence || fence.start || fence.end !== payload.length) return text;
+  if (marker && (!fence.closed || !marker.test(fence.body))) return text;
+  return lead + fence.body.trim();
+}
+
+function fenceError(text, source) {
+  for (const fence of codeFences(text)) {
+    if (MARKDOWN_FENCE_INFO.test(fence.info.split(/[ \t]/, 1)[0])) return 'unexpected_code_fence';
+    if (!fence.closed) return 'unclosed_code_fence';
+    if (source !== undefined && codeFences(source).next().done) return 'unexpected_code_fence';
+  }
+  return '';
+}
+
+function stripLoneFence(text, source) {
+  if (!codeFences(source).next().done) return text;
+  const fences = [...codeFences(text)];
+  if (fences.length !== 1 || fences[0].closed) return text;
+  const { start, info } = fences[0];
+  if (info && !MARKDOWN_FENCE_INFO.test(info)) return text;
+  const normalized = text.replace(/\r\n/g, '\n');
+  const newline = normalized.indexOf('\n', start);
+  const clean = normalized.slice(0, start) + (newline < 0 ? '' : normalized.slice(newline + 1));
+  return clean.trim() || text;
+}
 
 /**
- * Canonical stage-1 text: `@@EQ-CONT`-style whole-line seam drift becomes the `[[EQ-CONT]]`
- * spelling, a block that is only a page number (furniture) is dropped, and a heading block that
- * runs on after a blank line is split there (a Markdown heading ends at its line). Untouched text
- * is returned as is, so repeated calls are stable.
+ * Canonical stage-1 text: remove protocol and Markdown-only wrappers, normalize seam markers,
+ * drop standalone page numbers, and separate headings from the prose that follows. Untouched
+ * text is returned as is, so repeated calls are stable.
  */
 export function canonS1(txt, equationLabels) {
-  const s = String(txt || '').replace(S1_AT_CONT, '[[$1]]');
+  const s = unwrapMarkdownFence(String(txt || ''), /^@@B$/m, '@@B\n').replace(S1_AT_CONT, '[[$1]]');
   const out = [];
   let changed = false;
-  for (const b of parseEnBlocks(s)) {
+  for (const raw of parseEnBlocks(s)) {
+    const b = unwrapMarkdownFence(raw);
+    if (b !== raw) changed = true;
     if (PAGE_NUMBER.test(b)) { changed = true; continue; }
     const brk = /^#/.test(b) ? b.search(/\n[ \t]*\n/) : -1;
     if (brk > 0) {
@@ -85,7 +146,7 @@ export function stageOneError(en) {
   const blocks = parseEnBlocks(raw);
   if (!blocks.length) return 'no_blocks';
   for (const b of blocks) {
-    const err = stageOneMathError(b);
+    const err = fenceError(b) || stageOneMathError(b);
     if (err) return err;
   }
   return '';
@@ -118,9 +179,12 @@ export function maskDisplayMath(text, slotId) {
   return { text: masked, tokens };
 }
 
-/** Verify slot-scoped display-math placeholders and restore canonical formulas on block boundaries. */
-export function unmaskDisplayMath(reply, mask) {
-  const text = String(reply ?? '');
+/** Restore slot math; when the live slot source is supplied, also repair or reject leaked code fences. */
+export function unmaskDisplayMath(reply, mask, source = undefined) {
+  const raw = String(reply ?? '');
+  const text = source === undefined ? raw : stripLoneFence(raw, source);
+  const err = source === undefined ? '' : fenceError(text, source);
+  if (err) return { ok: false, error: err, text: '' };
   const expected = Array.isArray(mask?.tokens) ? mask.tokens : [];
   const allowed = new Set(expected.map((t) => t.token));
   const counts = new Map();
@@ -157,9 +221,11 @@ function slotSources(stage1, { cut = null, refplan = null, ovt = '' } = {}) {
   return (id) => (send[id - 1] !== undefined && id === send.length && ovt ? `${send[id - 1]} ${ovt}` : send[id - 1]);
 }
 
-/** Put dropped closing `$` back into cached Stage-2 output slot by slot; intact text is returned as is. */
+/** Unwrap a complete cached Stage-2 reply and repair dropped closing `$` slot by slot. */
 export function repairStageTwo(stage1, zh, layout) {
-  const zhMap = parseZhBlocks(zh);
+  if (typeof zh !== 'string') return zh;
+  const text = unwrapMarkdownFence(zh, ZH_SLOT_LINE);
+  const zhMap = parseZhBlocks(text);
   const source = slotSources(stage1, layout);
   let changed = false;
   for (const [id, z] of zhMap) {
@@ -169,7 +235,7 @@ export function repairStageTwo(stage1, zh, layout) {
     zhMap.set(id, fixed);
     changed = true;
   }
-  return changed ? zhStream(zhMap) : zh;
+  return changed ? zhStream(zhMap) : text;
 }
 
 /** Validate cached Stage-2 output against its Stage-1 blocks; returns '' when structurally sound. */
@@ -178,12 +244,11 @@ export function stageTwoCacheError(stage1, zh, layout) {
   if (MATH_PLACEHOLDER_RE.test(text)) { MATH_PLACEHOLDER_RE.lastIndex = 0; return 'math_placeholder'; }
   MATH_PLACEHOLDER_RE.lastIndex = 0;
   const zhMap = parseZhBlocks(text);
-  if (!zhMap.size) return inspectMath(text).error;
+  if (!zhMap.size) return fenceError(text) || inspectMath(text).error;
   const source = slotSources(stage1, layout);
   for (const [id, z] of zhMap) {
     const src = source(id);
-    if (src === undefined) continue;
-    const err = mathStructureError(contClean(src), contClean(z));
+    const err = fenceError(z, src) || (src === undefined ? '' : mathStructureError(contClean(src), contClean(z)));
     if (err) return err;
   }
   return '';
@@ -196,8 +261,8 @@ export function stageTwoCacheError(stage1, zh, layout) {
 function zhEntries(txt) {
   const out = [];
   let cur = null;
-  for (const line of String(txt).split('\n')) {
-    const id = /^@@(\d+)$/.exec(line);
+  for (const line of unwrapMarkdownFence(String(txt), ZH_SLOT_LINE).split('\n')) {
+    const id = ZH_SLOT_LINE.exec(line);
     if (id) { cur = { id: Number(id[1]), lines: [] }; out.push(cur); continue; }
     if (/^@@[A-Z][A-Z-]*$/.test(line)) { cur = null; continue; }
     if (cur) cur.lines.push(line);

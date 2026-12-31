@@ -9,6 +9,10 @@ import { mountComputeJobRow } from './compute-pods.js';
 export function projectSessionPage(events) {
   const byKey = new Map(), byEvent = new Map(), sequence = [];
   for (const ev of Array.isArray(events) ? events : []) {
+    if (ev?.role === 'compaction_boundary') {
+      if (ev.id) sequence.push({ key: ev.id, ts: Number(ev.ts) || 0, boundary: ev });
+      continue;
+    }
     const key = ev && (ev.turn_id || byEvent.get(ev.reply_to_event_id) || ev.id);
     if (!key) continue;
     let item = byKey.get(key);
@@ -20,6 +24,14 @@ export function projectSessionPage(events) {
     else item.note = ev;
   }
   return { byKey, sequence };
+}
+
+/** Render a decorative, non-interactive session boundary for both Chat and Compute. */
+export function renderCompactDivider(kit, event) {
+  const divider = kit.el('div', 'ex-compact-divider');
+  divider.dataset.evId = event.id;
+  divider.appendChild(kit.el('span', '', T.compacted));
+  return divider;
 }
 
 /** Tell whether an answer is still being written; the live surface shows it, not the stored event. */

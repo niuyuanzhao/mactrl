@@ -80,8 +80,9 @@ def test_short_page_projects_only_requested_slice_and_caches_compact_boundaries(
         "main", records, excluded=set(), deleted=set(), note_drafts=[], remediation_drafts=[],
         offset=None, limit=2, sess_root=sess_root, explain_cwd=explain_cwd,
     )
-    assert [e["id"] for e in page1["events"]] == ["t4:user", "t4:assistant"]
-    assert page1["events"][0]["compact_before"] is True
+    assert [e["id"] for e in page1["events"]] == ["compact:cb-4", "t4:user", "t4:assistant"]
+    assert page1["events"][1]["compact_before"] is True
+    assert (page1["offset"], page1["total"], page1["has_more_after"]) == (8, 10, False)
     assert called_paths == ["sid-4.jsonl"]
 
     # Second identical read reuses the immutable compact-boundary cache (zero JSONL re-parses).
@@ -89,8 +90,49 @@ def test_short_page_projects_only_requested_slice_and_caches_compact_boundaries(
         "main", records, excluded=set(), deleted=set(), note_drafts=[], remediation_drafts=[],
         offset=None, limit=2, sess_root=sess_root, explain_cwd=explain_cwd,
     )
-    assert [e["id"] for e in page2["events"]] == ["t4:user", "t4:assistant"]
+    assert page2 == page1
     assert called_paths == ["sid-4.jsonl"]
+
+
+@pytest.mark.parametrize("eid", ["main", "compute"])
+@pytest.mark.parametrize("trailing", [False, True])
+def test_compact_boundaries_are_ordered_and_share_their_anchor_page(tmp_path: Path, eid: str, trailing: bool) -> None:
+    from mpexplainer.native_jsonl import project_native_jsonl, session_jsonl_path
+
+    path = Path(session_jsonl_path(tmp_path, tmp_path, "sid"))
+    path.parent.mkdir()
+    rows = [
+        {"type": "user", "uuid": "u1", "message": {"content": "first"}},
+        {"type": "assistant", "uuid": "a1", "parentUuid": "u1", "message": {"content": "reply one"}},
+        {"type": "system", "subtype": "compact_boundary", "uuid": "c1", "logicalParentUuid": "a1"},
+        {"type": "user", "uuid": "summary", "parentUuid": "c1", "isCompactSummary": True,
+         "message": {"content": "private summary"}},
+        {"type": "user", "uuid": "u2", "parentUuid": "summary", "message": {"content": "second"}},
+        {"type": "assistant", "uuid": "a2", "parentUuid": "u2", "message": {"content": "reply two"}},
+    ]
+    if trailing:
+        rows += [{"type": "compact_boundary", "uuid": "c2", "logicalParentUuid": "a2"},
+                 {"type": "last-prompt", "leafUuid": "a2"}]
+    path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    native = project_native_jsonl(path)
+    assert native["compact_positions"] == [("c1", 1)] + ([("c2", 2)] if trailing else [])
+
+    records = [{"turn_id": f"t{i}", "question": text, "created_at": i, "attempts": [
+        {"session_id": "sid", "user_entry_uuid": f"u{i}", "assistant_entry_uuid": f"a{i}", "status": "done"},
+    ]} for i, text in enumerate(("first", "second"), 1)]
+
+    def page(offset: int | None, limit: int, query: str = "") -> dict[str, Any]:
+        return project_stream(eid, records, excluded=set(), deleted=set(), note_drafts=[], remediation_drafts=[],
+                              offset=offset, limit=limit, query=query, sess_root=tmp_path, explain_cwd=tmp_path)
+
+    expected = ["t1:user", "t1:assistant", "compact:c1", "t2:user", "t2:assistant"]
+    if trailing:
+        expected.append("compact:c2")
+    assert [e["id"] for e in page(None, 4)["events"]] == expected
+    assert [e["id"] for n in range(4) for e in page(n, 1)["events"]] == expected
+    assert [e["id"] for e in page(None, 2)["events"]] == expected[2:]
+    assert page(None, 2, "compact")["hits"] == []
+    assert all(set(e) == {"role", "id", "ts"} for e in page(None, 4)["events"] if e["role"] == "compaction_boundary")
 
 
 def test_runtime_live_delta_reuses_unchanged_public_block_dicts(tmp_path: Path) -> None:

@@ -77,7 +77,7 @@ from mpexplainer.settings import (
     read_managed_settings_env,
     resolve_secret_env,
 )
-from mpexplainer.stream import blocks_plain_text, note_event, project_stream, remediation_proposal
+from mpexplainer.stream import _compact_event, blocks_plain_text, note_event, project_stream, remediation_proposal
 from mpexplainer.tools_mcp import ExplainToolsConfig
 from mpexplainer.turns import EID_RE, AskRequest, ExplainTurnsMixin
 from mptranscripts.attribution import locate_tool_use_prompt
@@ -375,6 +375,7 @@ class ExplainerBundle(ExplainTurnsMixin):
         self._remediate_sender = remediate_sender
 
         self._sessions: dict[str, list[dict[str, Any]]] = {}
+        self._live_compacts: dict[str, dict[str, dict[str, Any]]] = {}
         self._excluded_turns: dict[str, set[str]] = {}
         self._deleted_turns: dict[str, set[str]] = {}
         self._note_drafts: dict[str, dict[str, Any]] = {}
@@ -606,6 +607,14 @@ class ExplainerBundle(ExplainTurnsMixin):
         data["eid"] = event_eid
         if kind == "explain_runtime_status" and isinstance(data.get("status"), dict):
             data["status"] = {**data["status"], "eid": str(data["status"].get("eid") or event_eid)}
+        if kind == "explain_compact":
+            uid, ts = data["uuid"], data["ts"]
+            by_uid = self._live_compacts.setdefault(event_eid, {})
+            by_uid[uid] = {k: data[k] for k in ("uuid", "ts", "anchor_turn_id", "after_turn")}
+            # JSONL owns historical markers; the bounded overlay covers a concurrent append.
+            if len(by_uid) > 64:
+                by_uid.pop(next(iter(by_uid)))
+            data["boundary"] = _compact_event(uid, ts)
         peer_turn = str(event.get("turn_id") or "").startswith("peer-")
         if kind in ("explain_runtime_status", "explain_peer_reply_arrived", "explain_compact") or (
             kind == "explain_live_delta" and peer_turn
@@ -1318,6 +1327,7 @@ class ExplainerBundle(ExplainTurnsMixin):
                 # Slice and project directly from a shallow snapshot on the loop instead of
                 # JSON-round-tripping the entire stream and every draft before slicing.
                 events_snap = list(bundle._sessions.get(eid, ()))
+                compact_snap = tuple(bundle._live_compacts.get(eid, {}).values())
                 excluded_snap = set(bundle._excluded_turns.get(eid, set()))
                 deleted_snap = set(bundle._deleted_turns.get(eid, set()))
                 left_snap = left_turns(events_snap)
@@ -1344,13 +1354,15 @@ class ExplainerBundle(ExplainTurnsMixin):
                 if sess_root and explain_cwd:
                     payload = await self._run(lambda: project_stream(
                         eid, events_snap, excluded=excluded_snap, deleted=deleted_snap, left=left_snap,
-                        later=later_snap, note_drafts=notes_snap, remediation_drafts=fixes_snap, offset=offset, limit=limit, query=query, around=around,
+                        later=later_snap, note_drafts=notes_snap, remediation_drafts=fixes_snap,
+                        offset=offset, limit=limit, query=query, around=around, live_compacts=compact_snap,
                         sess_root=sess_root, explain_cwd=explain_cwd,
                     ))
                 else:
                     payload = project_stream(
                         eid, events_snap, excluded=excluded_snap, deleted=deleted_snap, left=left_snap,
-                        later=later_snap, note_drafts=notes_snap, remediation_drafts=fixes_snap, offset=offset, limit=limit, query=query, around=around,
+                        later=later_snap, note_drafts=notes_snap, remediation_drafts=fixes_snap,
+                        offset=offset, limit=limit, query=query, around=around, live_compacts=compact_snap,
                     )
                 persisted = bundle._runtime_state.get(eid) or {}
                 persisted_sid = str(persisted.get("active_session_id") or "")

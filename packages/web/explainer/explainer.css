@@ -351,8 +351,11 @@ body.win.win-explain .ex-bar > #exdock {
 .ex-code-hd { display: flex; gap: var(--ex-gap); justify-content: space-between; align-items: center; padding: 2px 6px 2px 10px; background: #232629; border-bottom: 1px solid var(--ex-line); font-size: 11px; color: var(--ex-dim); }
 .ex-md .ex-code-wrap pre { margin: 0; border: 0; border-radius: 0; }
 
-.ex-divider { display: flex; align-items: center; gap: 8px; color: var(--ex-dim); font-size: 11px; }
-.ex-divider::before, .ex-divider::after { content: ''; flex: 1; border-top: 1px solid var(--ex-line); }
+.ex-divider, .ex-compact-divider { display: flex; align-items: center; gap: 8px; color: var(--ex-dim); font-size: 11px; }
+:is(.ex-divider, .ex-compact-divider)::before, :is(.ex-divider, .ex-compact-divider)::after {
+  content: ''; flex: 1; border-top: 1px solid var(--ex-line);
+}
+.ex-compact-divider { gap: 10px; min-width: 0; line-height: 1.35; }
 .ex-divider > span { padding: 1px 8px; border-radius: var(--pill-r, 999px); background: #2a2b2e; border: 1px solid var(--ex-line); }
 .ex-fold > summary, .cc-sub-d > summary, .cc-step-d > summary { cursor: pointer; color: var(--ex-dim); }
 .cc-sub-d > summary, .cc-step-d > summary, .ob-props > summary, .ob-sec > summary { list-style: none; }

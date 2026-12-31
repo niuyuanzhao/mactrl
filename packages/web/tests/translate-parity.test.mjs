@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import test from 'node:test';
+import { createContext, runInContext } from 'node:vm';
 import { createApiClient } from '../shared/api.js';
 import { createMarkdownDom } from '../shared/md-dom.js';
 import { closeInlineMath, mathStructureError, splitTableRow } from '../shared/md-rules.js';
@@ -12,7 +14,7 @@ import { checkableProse } from '../translate/prose.js';
 import {
   applyCut, blockKind, canonS1, checkPageProse, composePage, foldCont, maskDisplayMath, pageSeam, pairUp, parseEnBlocks,
   parseZhBlocks, proseSendIds, referenceMask, replaceDupeHead, replyBlocks, seamAfter, sentenceEnds, splitRatio,
-  stripSeams, trimOverlap, unmaskDisplayMath, wordSplit, zhStream,
+  stageOneError, stageTwoCacheError, stripSeams, trimOverlap, unmaskDisplayMath, wordSplit, zhStream,
 } from '../translate/stages.js';
 import {
   decideColumns, detectColumns, extractPage, pageTailFromTc, pageTextFromTc, rawItems, referenceLines,
@@ -171,6 +173,110 @@ test('stage-1 blocks split only on anchored @@B lines; stage-2 blocks are keyed 
   assert.equal(canonS1('@@B\n## 1 Intro\n\nBody text of the section.\n@@B\n4'), '@@B\n## 1 Intro\n@@B\nBody text of the section.');
   const plain = `@@B\n## Title\n@@B\n${english('Alpha')}`;
   assert.equal(canonS1(plain), plain, 'untouched text is returned as is');
+});
+
+const TABLE_3 = 'Table 3: Results by method.\n| Method | Score |\n|---|---|\n| Baseline | $\\alpha = 0.1$ |';
+const TABLE_6 = TABLE_3.replace('Table 3:', 'Table 6:');
+const TABLE_ZH = '表：各方法的结果。\n| 方法 | 分数 |\n|---|---|\n| 基线 | $\\alpha = 0.1$ |';
+const TABLE_TAIL = 'At $\\alpha = 0.1$,';
+const TABLE_TAIL_ZH = '在 $\\alpha = 0.1$ 时，';
+const FENCED_TABLE_3 = `@@B\n\`\`\`markdown\n${TABLE_3}\n@@B\n${TABLE_TAIL}\n\`\`\` `;
+const FENCED_TABLE_6 = `\`\`\`markdown\n${TABLE_6}\n@@B\nSee Example 2018.\n\`\`\``;
+
+test('PDF table fences are unwrapped before @@B splitting; old Chinese split fences fail cache admission', () => {
+  const require = createRequire(import.meta.url);
+  const doc = createFakeDocument();
+  doc.compatMode = 'CSS1Compat';
+  const ctx = createContext({ console, document: doc });
+  runInContext(readFileSync(new URL('../vendor/dist/katex.min.js', import.meta.url), 'utf8'), ctx);
+  const md = createMarkdownDom({ document: doc, markdownIt: require('../vendor/dist/markdown-it.min.js'), katex: ctx.katex });
+  const render = (text) => {
+    const host = doc.createElement('div');
+    host.appendChild(md.toNodes(text, { doc: true }));
+    return host;
+  };
+  const ovt = 'It is the only result we use.';
+  const cases = [
+    [FENCED_TABLE_3, '@@B\n', TABLE_3, TABLE_TAIL, TABLE_TAIL_ZH],
+    [FENCED_TABLE_6, '', TABLE_6, 'See Example 2018.', '见 2018 年的例子。'],
+  ];
+  for (const [raw, prefix, table, tail, zhTail] of cases) {
+    const [oldTable] = parseEnBlocks(raw);
+    assert.equal(render(oldTable).querySelectorAll('pre code').length, 1, 'negative control: the raw split renders as code');
+    const en = `${prefix}${table}\n@@B\n${tail}`;
+    assert.equal(canonS1(raw), en);
+    assert.equal(canonS1(en), en, 'canonical text is stable');
+    assert.equal(stageOneError(en), '');
+    const zh = `@@1\n${TABLE_ZH}\n@@2\n${zhTail}\n它是唯一使用的结果。`;
+    const good = unpackEnv(packEnv({ en: raw, zh, ovt }));
+    assert.deepEqual([good.valid, good.stage1, good.stage2, good.reason], [true, en, zh, null]);
+    assert.equal(stageTwoCacheError(en, zh, { ovt }), '');
+    for (const text of [parseEnBlocks(good.stage1)[0], parseZhBlocks(good.stage2).get(1)]) {
+      const rendered = render(text);
+      assert.equal(rendered.querySelectorAll('table').length, 1);
+      assert.equal(rendered.querySelectorAll('table .katex').length, 1);
+      assert.equal(rendered.querySelectorAll('pre').length, 0);
+      assert.match(rendered.textContent, /^(?:Table [36]:|表：)/);
+    }
+    for (const [badZh, reason] of [
+      [zh.replace('@@1\n', '@@1\n```markdown\n'), 'unexpected_code_fence'],
+      [zh.replace('它是唯一', '```它是唯一'), 'unclosed_code_fence'],
+      [zh + '\n```', 'unclosed_code_fence'],
+    ]) {
+      assert.equal(stageTwoCacheError(en, badZh, { ovt }), reason);
+      const bad = unpackEnv(packEnv({ en: raw, zh: badZh, ovt }));
+      assert.deepEqual([bad.valid, bad.stage1, bad.stage2, bad.reason], [true, en, '', reason]);
+    }
+  }
+});
+
+test('fence repairs are limited to Markdown wrappers and retain real listings', () => {
+  const prose = 'The method returns a score.';
+  const clean = `@@B\n${TABLE_3}\n@@B\n${prose}`;
+  for (const fence of ['```', '~~~', '````md', '~~~gfm', '```MARKDOWN']) {
+    const close = fence.match(/^[`~]+/)[0];
+    assert.equal(canonS1(`${fence}\n${clean}\n${close}`), clean);
+    assert.equal(canonS1(`@@B\n${fence}\n${TABLE_3}\n@@B\n${prose}\n${close}`), clean);
+  }
+  for (const fence of ['```markdown', '~~~md', '```gfm']) {
+    const close = fence.slice(0, 3);
+    for (const ending of ['', `\n${close}`]) {
+      assert.equal(canonS1(`@@B\n${prose}\n@@B\n${fence}\n${TABLE_3}${ending}`), `@@B\n${prose}\n@@B\n${TABLE_3}`);
+    }
+  }
+  const code = ['```algorithm\n1: for each $x$ in $D$\n```', '```\nprint("$HOME")\n```',
+    '~~~python\nprint("$HOME")\n~~~', '````python\ns = """\n```markdown\ninside code\n```\n"""\n````'];
+  const mixed = `@@B\n${TABLE_3}\n@@B\n${code[0]}\n@@B\n${code[1]}`;
+  assert.equal(canonS1(`\`\`\`\`markdown\n${mixed}\n\`\`\`\``), mixed, 'only the outer wrapper is removed');
+  for (const listing of code) {
+    const short = `@@B\n${listing}`;
+    const long = `${short}\n@@B\n${prose}\n@@B\n${listing}`;
+    for (const en of [short, long]) {
+      assert.equal(canonS1(en), en);
+      assert.equal(stageOneError(en), '');
+      const zh = en === short ? `@@1\n${listing}` : `@@1\n${listing}\n@@2\n${ZH}\n@@3\n${listing}`;
+      assert.equal(unpackEnv(packEnv({ en, zh })).stage2, zh);
+    }
+  }
+  const en = `@@B\n${prose}`;
+  assert.equal(stageOneError(canonS1('@@B\n```algorithm\n1: reverse order')), 'unclosed_code_fence');
+  assert.equal(stageOneError(`@@B\n${prose}\n~~~md\n${TABLE_3}\n~~~`), 'unexpected_code_fence');
+  assert.equal(stageTwoCacheError(en, `@@1\n${code[0]}`), 'unexpected_code_fence');
+  assert.equal(stageTwoCacheError(en, `@@1\n\`\`\`md\n${TABLE_ZH}\n\`\`\``), 'unexpected_code_fence');
+});
+
+test('Stage-2 protocol wrappers are unwrapped without treating actual code slots as wrappers', () => {
+  const zh = `@@1\n${TABLE_ZH}\n@@2\n${ZH}`;
+  for (const [open, close] of [['```markdown', '```'], ['~~~md', '~~~'], ['````gfm', '````'], ['```', '```']]) {
+    const wrapped = `${open}\n${zh}\n${close} `;
+    assert.equal(zhStream(parseZhBlocks(wrapped)), zh);
+    assert.equal(zhStream(replyBlocks(wrapped, 2)), zh);
+  }
+  const en = `@@B\n${TABLE_3}\n@@B\n${english('Last')}`;
+  assert.equal(unpackEnv(packEnv({ en, zh: `\`\`\`markdown\n${zh}\n\`\`\`` })).stage2, zh,
+    'a complete outer wrapper is stripped from the cached stream');
+  const listing = '```\nprint("$HOME")\n```';
+  assert.equal(replyBlocks(`@@1\n${listing}`, 1).get(1), listing);
 });
 
 test('foldCont joins math-interrupted sentences; pairUp restores the order', () => {
@@ -647,6 +753,33 @@ test('cache hits: complete envelopes paint with zero translate calls; stage-1-on
   assert.deepEqual(server.translateBodies().map((b) => b.stage), [2]);
   assert.equal(h.storage.getItem(unitCacheKey(half)) !== null, true, 'server hit backfills the local tier');
   assert.deepEqual(h.done.map((d) => d.u.page).sort(), [1, 2]);
+});
+
+test('server cache heals a split PDF wrapper by sending clean Stage 1 and overfill to Stage 2 only', async () => {
+  const tail = `${TABLE_TAIL} we average the results from all previous experiments because`;
+  const ovt = 'it is the only result we use.';
+  const zhTail = `${TABLE_TAIL_ZH}我们对之前的所有实验结果求平均，因为`;
+  const oldZh = `@@1\n\`\`\`markdown\n${TABLE_ZH}\n@@2\n${zhTail}\n\`\`\`它是唯一使用的结果。`;
+  const raw = packEnv({ en: FENCED_TABLE_3.replace(TABLE_TAIL, tail), zh: oldZh, ov: ovt.length + 1, ovt });
+  const freshZh = `@@1\n${TABLE_ZH}\n@@2\n${zhTail}它是唯一使用的结果。`;
+  // Fresh response has a page-wide wrapper and individual leaked delimiter lines in both slots.
+  const split = freshZh.replace('@@1\n', '@@1\n```markdown\n') + '\n```';
+  const reply = `\`\`\`\`markdown\n${split}\n\`\`\`\``;
+  const server = fakeServer({ translate: () => jsonResponse({ results: [{ ok: true, text: reply }] }) });
+  const u = pageUnit(1);
+  const next = pageUnit(2, `@@B\n${ovt} ${english('Next')}`);
+  const key = unitCacheKey(u);
+  server.store.set(key, raw);
+  const h = queueHarness(server, { pages: [u, next] });
+  h.queue.add([u]);
+  await settle();
+  assert.deepEqual(server.translateBodies().map((b) => [b.stage, b.blocks]), [[2, [TABLE_3, `${tail} ${ovt}`]]]);
+  const cleanEn = `@@B\n${TABLE_3}\n@@B\n${tail}`;
+  assert.deepEqual(server.cacheBodies().find((b) => b.replace)?.replace,
+    { k: key, v: packEnv({ en: cleanEn }), expected: raw, src: 'paper.pdf' });
+  assert.deepEqual(h.done[0].res, { ok: true, en: cleanEn, zh: freshZh });
+  const cached = unpackEnv(server.store.get(key));
+  assert.deepEqual([cached.stage2, cached.ovt], [freshZh, ovt]);
 });
 
 test('text jobs batch 8 paragraphs, keep 3 requests in flight, and a 503 marks the queue dead once', async () => {

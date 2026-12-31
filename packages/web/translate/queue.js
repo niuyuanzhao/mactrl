@@ -268,10 +268,11 @@ export function createTranslationQueue({
       wanted.forEach((id, i) => {
         slotBad.delete(id);
         if (!got.has(i + 1)) return;
-        const unmasked = unmaskDisplayMath(got.get(i + 1), masks[i]);
+        const source = slotSource(id);
+        const unmasked = unmaskDisplayMath(got.get(i + 1), masks[i], source);
         if (!unmasked.ok) { slotBad.add(id); map.delete(id); return; }
-        const zh = closeInlineMath(slotSource(id), unmasked.text);
-        if (mathStructureError(contClean(slotSource(id)), contClean(zh))) {
+        const zh = closeInlineMath(source, unmasked.text);
+        if (mathStructureError(contClean(source), contClean(zh))) {
           slotBad.add(id);
           map.delete(id);
           return;

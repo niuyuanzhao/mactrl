@@ -5,7 +5,7 @@ import { createComputeJobs, computeRoutes, explainRoutes, explainAssetUrl, resul
 import { createComposer } from './composer.js';
 import { createContextPicker } from './context-picker.js';
 import { createTranscriptRenderer } from './transcript.js';
-import { mountSessionDock, mountTurnSurface, projectSessionPage, turnVersions } from './surface.js';
+import { mountSessionDock, mountTurnSurface, projectSessionPage, renderCompactDivider, turnVersions } from './surface.js';
 import { computeRuntimeText, describeRequest, mountComputeJobRow, renderComputePod, renderMath } from './compute-pods.js';
 import { compileSafeMathFn } from './graph-canvas.js';
 import { resolveStaticAssetUrl } from '../shared/render.js';
@@ -919,14 +919,18 @@ export function mountComputePane({ api, controller, kit, md, notify, copy, onIma
     const { byKey, sequence } = projectSessionPage(state.events);
     lastByKey = byKey;
     const blocks = asArray(state.liveBlocks);
-    const liveKey = state.liveTurnId || state.runtime?.active_turn_id || sequence.at(-1)?.key || 'live';
+    const liveKey = state.liveTurnId || state.runtime?.active_turn_id || [...byKey.keys()].at(-1) || 'live';
     if (blocks.length && !byKey.has(liveKey)) sequence.push({ key: liveKey, ts: Date.now() / 1000 });
     const all = [...sequence, ...local].sort((a, b) => a.ts - b.ts);
     const busy = Boolean(state.activeJob || state.runtime?.busy || state.submitting);
-    const olderTurns = Math.floor((state.offset || 0) / 2);
-    cellCollection = reconcileKeyed(cells, all.map((item, i) => ({ id: item.key, item, number: olderTurns + i + 1 })), {
-      create: ({ id }) => { const row = cellPair(id); rows.set(id, row); return row.pair; },
+    let turnNumber = Math.floor((state.offset || 0) / 2);
+    cellCollection = reconcileKeyed(cells, all.map((item) => ({ id: item.key, item, number: item.boundary ? null : ++turnNumber })), {
+      create: ({ id, item }) => {
+        if (item.boundary) return renderCompactDivider(kit, item.boundary);
+        const row = cellPair(id); rows.set(id, row); return row.pair;
+      },
       patch(_node, { id, item, number }) {
+        if (item.boundary) return;
         const row = rows.get(id);
         row.inIndex.textContent = `In[${number}]`; row.outIndex.textContent = `Out[${number}]`;
         const input = JSON.stringify(item.user || [item.tex, item.prose]);

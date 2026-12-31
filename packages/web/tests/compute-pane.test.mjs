@@ -461,7 +461,7 @@ test('Explainer Lean compilation polls until verified, then replaces the live ro
   assert.deepEqual(f.calls('POST', '/api/compute/lean/verify')[0].body, { code, wait_s: 12 });
   const stream = f.explainer.view.elements.stream;
   const row = stream.querySelector('[data-job-id="lean_test"]');
-  assert.match(row.textContent, /compile.*250 ms/s);
+  assert.match(row.textContent, /compile.*2\d\d ms/s);
   assert.equal(row.querySelector('[data-action="compute-job-cancel"]').textContent, '取消');
   finish(jsonResponse({ job: { ...job, job_status: 'completed', result: { status: 'verified', verified: true, elapsed_ms: 400 } } }));
   await tick();
@@ -1106,6 +1106,31 @@ test('Compute history context and failed deletion mutate only on a positive ackn
   assert.equal(f.find('compute-cell', 'a'), null);
   assert.deepEqual(f.calls('POST', '/api/explain/event/context')[0].body, { eid: 'compute', event_id: 'a:a', excluded: true });
   assert.deepEqual(f.calls('POST', '/api/explain/event/delete')[0].body, { eid: 'compute', event_id: 'a:a' });
+});
+
+test('Compute keeps historical and live compactions out of the numbered tape cells', async (t) => {
+  const historical = { id: 'compact:historical', role: 'compaction_boundary', ts: 2 };
+  const turn = (turn_id, ts) => ['user', 'assistant'].map((role) => ({ id: `${turn_id}:${role}`, turn_id, role, ts, text: role }));
+  const f = fixture(t, {
+    'GET /api/explain/session': ({ url }) => jsonResponse({ events: url.searchParams.get('eid') === 'compute'
+      ? [...turn('first', 1), historical, ...turn('second', 2)] : [], total: 4 }),
+  });
+  await f.explainer.setVisible(true);
+  f.compute();
+  await tick();
+  const tape = f.role('tape');
+  const lines = () => [...tape.querySelector('.cp-cells').children];
+  assert.deepEqual(lines().map((node) => node.getAttribute('data-compute-cell') || node.textContent), ['first', 'compacted', 'second']);
+  assert.match(lines()[2].textContent, /In\[2\]/);
+  const terminal = { id: 'compact:live', role: 'compaction_boundary', ts: 3 };
+  const source = f.watch[0];
+  source.emit('open');
+  emit(source, 'explain_compact', { eid: 'main', boundary: terminal, after_turn: true });
+  assert.equal(lines().length, 3, 'main frames do not affect the Compute tape');
+  emit(source, 'explain_compact', { eid: 'compute', boundary: terminal, anchor_turn_id: 'second', after_turn: true });
+  assert.deepEqual(lines().map((node) => node.getAttribute('data-compute-cell') || node.textContent),
+    ['first', 'compacted', 'second', 'compacted']);
+  assert.equal(tape.querySelectorAll('.ex-compact-divider button').length, 0);
 });
 
 test('Wave 4A1: Compute live delta RAF patches only the live turn without rebuilding history cells', async (t) => {

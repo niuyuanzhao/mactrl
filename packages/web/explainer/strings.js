@@ -114,7 +114,7 @@ export const T = Object.freeze({
   earlier: (n) => `↑ 更早的 ${n} 条`,
   hitCount: (n) => `命中 ${n} 处（点击回到那一段）`, noHits: '没有找到',
   hitQuestion: '› 提问', hitAnswer: '⏺ 讲解', newSource: '新来源',
-  compacted: (turns, kTokens) => `早期对话已压缩（覆盖 ${turns} 条记录${kTokens ? ` · ${kTokens}K tokens` : ''}）`,
+  compacted: 'compacted',
   checkThisPassage: '核查并讲解这段', imageOnly: '（图片）',
   collapseSource: '收起原对话', expandSource: '展开原对话上下文',
   expandSourceTitle: '加载被引用的原会话轮次',

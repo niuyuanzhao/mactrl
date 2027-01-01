@@ -213,7 +213,7 @@ test('createPasteArbiter coordinates terminal vs explainer vs modals without ste
   });
 });
 
-test('terminal keybar keeps Paste near the front, uses named emoji for Paste, Read and Image, and preserves raw Ctrl+v', () => {
+test('terminal keybar keeps Paste second-to-last (between Read and Image), uses named emoji, and preserves raw Ctrl+v', () => {
   const { doc } = createFakeDom();
   const host = doc.createElement('div');
   doc.body.appendChild(host);
@@ -228,11 +228,13 @@ test('terminal keybar keeps Paste near the front, uses named emoji for Paste, Re
     onPasteClipboard: () => { pasted++; },
     onPasteImageFile: () => {},
   });
-  const buttons = bar.root.children.filter((el) => el.tagName === 'BUTTON');
-  const pasteIdx = buttons.findIndex((b) => b.getAttribute('data-action') === 'paste-text');
-  assert.ok(pasteIdx >= 0 && pasteIdx <= 5, `expected Paste button near front, got index ${pasteIdx}`);
-  assert.equal(buttons[pasteIdx].textContent, '📋');
-  assert.match(buttons[pasteIdx].getAttribute('aria-label'), /^粘贴/);
+  const controls = bar.root.children.filter((el) => el.tagName === 'BUTTON' || el.tagName === 'LABEL');
+  const pasteIdx = controls.findIndex((b) => b.getAttribute('data-action') === 'paste-text');
+  assert.equal(pasteIdx, controls.length - 2, `expected Paste second-to-last (${controls.length - 2}), got ${pasteIdx}`);
+  assert.equal(controls[pasteIdx - 1].getAttribute('data-action'), 'read-mode');
+  assert.equal(controls[pasteIdx + 1].getAttribute('data-action'), 'paste-image');
+  assert.equal(controls[pasteIdx].textContent, '📋');
+  assert.match(controls[pasteIdx].getAttribute('aria-label'), /^粘贴/);
 
   const readMode = bar.root.querySelector('[data-action="read-mode"]');
   assert.equal(readMode.textContent, '👁');
@@ -253,7 +255,7 @@ test('terminal keybar keeps Paste near the front, uses named emoji for Paste, Re
   assert.match(imageInput.getAttribute('aria-label'), /发送图片/);
   assert.equal(imageLabel.getAttribute('title'), imageInput.getAttribute('aria-label'));
 
-  buttons[pasteIdx].click();
+  controls[pasteIdx].click();
   assert.equal(pasted, 1);
 
   // Virtual Ctrl one-shot + 'v' still produces raw 0x16.

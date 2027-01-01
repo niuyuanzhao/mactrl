@@ -1743,6 +1743,12 @@ class FourDefectsRegressionTests(unittest.TestCase):
         self.assertIn("keep track of your progress", more_out)
         self.assertNotIn("The update_steps tool hasn't been used recently", more_out)
 
+        # A summary that counts MCP tools must compile too, not only built-in names.
+        mcp_out = agy_compiler.compile_messages_to_agy_envelopes([{
+            "role": "user", "content": "Tool calls so far: mcp__memory__memory_save×2, Bash×3\nStatus?",
+        }])[0]["content"]
+        self.assertIn(f"Tool calls so far: {normalize_mcp_tool_name('mcp__memory__memory_save')}×2, run_command×3", mcp_out)
+
         # When update_steps is in the active CLI vocabulary, rewrite the task nudge directly to update_steps.
         with_steps_out = agy_compiler.compile_messages_to_agy_envelopes(
             more_msgs,

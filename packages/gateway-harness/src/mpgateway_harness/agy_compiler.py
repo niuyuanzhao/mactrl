@@ -77,6 +77,7 @@ from .tool_algebra import (
     _DROPPED_DECLARATION_NAMES,
     _NATIVE_DECLARATION_MAP,
     desktop_tool_name,
+    normalize_mcp_tool_name,
 )
 
 _USER_REQUEST_GUIDANCE = "User requests are enclosed within <USER_REQUEST> tags."

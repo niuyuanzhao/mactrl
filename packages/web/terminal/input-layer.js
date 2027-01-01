@@ -575,19 +575,7 @@ export function mountKeyBar({
     wireKey(btn, key, false);
     root.appendChild(btn);
   };
-  appendKey('esc');
-  if (typeof onPasteClipboard === 'function') {
-    const btn = makeButton(doc, STRINGS.pasteText, {
-      'data-action': 'paste-text',
-      title: STRINGS.pasteTextTitle,
-      'aria-label': STRINGS.pasteTextTitle,
-    });
-    on(btn, 'mousedown', (e) => e.preventDefault?.());
-    on(btn, 'click', () => onPasteClipboard());
-    root.appendChild(btn);
-  }
   for (const key of KEY_ORDER) {
-    if (key === 'esc') continue;
     appendKey(key);
   }
 
@@ -606,6 +594,16 @@ export function mountKeyBar({
     });
     on(readModeBtn, 'click', () => onToggleReadMode());
     root.appendChild(readModeBtn);
+  }
+  if (typeof onPasteClipboard === 'function') {
+    const btn = makeButton(doc, STRINGS.pasteText, {
+      'data-action': 'paste-text',
+      title: STRINGS.pasteTextTitle,
+      'aria-label': STRINGS.pasteTextTitle,
+    });
+    on(btn, 'mousedown', (e) => e.preventDefault?.());
+    on(btn, 'click', () => onPasteClipboard());
+    root.appendChild(btn);
   }
   if (typeof onPasteImageFile === 'function') {
     // A native <label for=input> opens the picker without script-initiated clicks (iOS ignores those).

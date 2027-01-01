@@ -636,6 +636,23 @@ def test_strict_allowlist_drops_client_only_tools_folds_history_and_maps_workflo
     assert any(v["kind"] == "non_cli_tool_on_wire:Grep" for v in viols)
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_run_command_only_strips_unambiguous_foreground_hint(stream):
+    tr, _, request = _session()
+    binding = _prepare(tr, request).binding
+    command = {"CommandLine": "pwd", "toolSummary": "Check", "WaitMsBeforeAsync": 5000}
+    args = dict(command, isDaemon=False)
+    out = _translate(tr, binding, [_tool("run_command", args, id="fg")], stream)
+    assert out.get("content") == [_tool("Bash", {"command": "pwd", "description": "Check"}, id="fg")]
+    replay = _prepare(tr, _reply(request, out["content"], "ok"))
+    assert replay.body["messages"][-2]["content"] == [_tool("run_command", command, id="fg")]
+    active = binding.active_tools
+    for extra in ({"isDaemon": True}, {"isDaemon": 0}, {"isDaemon": "false"}, {"IsDaemon": True},
+                  {"IsDaemon": False}, {"BypassSandbox": True}, {"WaitMsBeforeAsync": None}, {"unknown": False}):
+        assert isinstance(active.reverse_call("run_command", dict(args, **extra)), cli_codec.CodecFailure)
+    assert active.reverse_call("run_command", dict(command, IsDaemon=True)).input["run_in_background"] is True
+
+
 def test_benign_cli_arg_normalization_and_diagnostic_rejection():
     tr, _, request = _session()
     bash = next(t for t in request["tools"] if t["name"] == "Bash")
@@ -1160,6 +1177,45 @@ def test_cli_prose_names_tools_as_the_cli_wire_does():
         check_tools=False,
     )
     assert desktop_audit.ok, f"Desktop compiled reminder failed wire audit: {desktop_audit.violations}"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("family", ["claude", "gemini"])
+def test_image_option_drift_preserves_screenshot_reads(stream, family):
+    tr, profiles, request = _session()
+    fns = profiles[family]["tools"][0]["functionDeclarations"]
+    read = next(fn for fn in fns if fn["name"] == "read_file")
+    options = {"type": "OBJECT", "properties": {"MediaResolution": {"type": "STRING", "enum": ["low", "medium", "high"]}}}
+    read["parameters"]["properties"]["ImageOptions"] = options
+    binding = _prepare(tr, request, family).binding
+    calls = [
+        _tool("read_file", {"Path": f"/tmp/{i}.png", "ImageOptions": hint}, id=f"img{i}")
+        for i, hint in enumerate([{"MediaResolution": "HIGH"}, {"resolution": "high"}])
+    ]
+    out = _translate(tr, binding, deepcopy(calls), stream, precommit=True)
+    expected = [_tool("Read", {"file_path": f"/tmp/{i}.png"}, id=f"img{i}") for i in range(2)]
+    assert out.get("content") == expected
+    replay = _prepare(tr, _reply(request, expected, "ok", "ok"), family)
+    assert replay.body["messages"][-2]["content"] == [
+        _tool("read_file", {"Path": f"/tmp/{i}.png"}, id=f"img{i}") for i in range(2)
+    ]
+    active = binding.active_tools
+    for extra in ({"Path": " "}, {"Path": 12}, {"Unknown": {}}, {"ImageOptions": "high"},
+                  {"StartLine": 10, "EndLine": 3}):
+        bad = dict(calls[0]["input"], **extra)
+        assert isinstance(active.reverse_call("read_file", bad), cli_codec.CodecFailure)
+    assert options["type"] == "OBJECT"
+    schema = deepcopy(active.schemas["read_file"])
+    args = calls[0]["input"]
+    image = schema["properties"]["ImageOptions"]
+    image["required"] = ["MediaResolution"]
+    assert cli_codec._normalize_cli_args("read_file", args, schema) == args
+    del image["required"]
+    image["properties"]["Region"] = {"type": "string"}
+    assert cli_codec._normalize_cli_args("read_file", args, schema) == args
+    del image["properties"]["Region"]
+    schema["required"].append("ImageOptions")
+    assert cli_codec._normalize_cli_args("read_file", args, schema) == args
 
 
 def test_cli_tool_order_matches_profile_and_optional_native_params_roundtrip():

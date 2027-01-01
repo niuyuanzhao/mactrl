@@ -456,7 +456,7 @@ def _project_role_declaration(fn: dict[str, Any], client: dict[str, Any]) -> dic
 
 
 def _normalize_cli_args(name: str, args: Any, schema: dict[str, Any]) -> Any:
-    """Losslessly normalize benign model arg quirks (null optionals, integral floats, no-op defaults, StartLine=0)."""
+    """Strip known no-ops before validation without inferring missing arguments."""
     if not isinstance(args, dict):
         return args
     props = schema.get("properties") or {}
@@ -467,14 +467,26 @@ def _normalize_cli_args(name: str, args: Any, schema: dict[str, Any]) -> Any:
         if val is None and key not in required:
             continue
         if key not in props:
+            # Foreground is the default. Never promote a misspelling to a background request.
+            if name == "run_command" and key == "isDaemon" and val is False and "IsDaemon" not in args:
+                continue
             if key in noops:
                 norm_val = int(val) if isinstance(val, float) and val.is_integer() else val
                 if any(type(norm_val) is type(d) and norm_val == d for d in noops[key]):
                     continue
             out[key] = val
             continue
-        if props[key].get("type") == "integer" and isinstance(val, float) and val.is_integer():
+        spec = props[key]
+        if spec.get("type") == "integer" and isinstance(val, float) and val.is_integer():
             val = int(val)
+        # CC Read has no resolution control. Revisit if the sampled image contract grows.
+        if (
+            name == "read_file" and key == "ImageOptions" and key not in required
+            and isinstance(val, dict) and spec.get("type") == "object" and not spec.get("required")
+            and set(spec.get("properties", {})) == {"MediaResolution"} and not _valid(val, spec)
+        ):
+            _LOGGER.warning("Ignoring incompatible optional read_file.ImageOptions for Claude Read")
+            continue
         out[key] = val
     if name == "read_file" and type(out.get("StartLine")) is int and out["StartLine"] == 0:
         out["StartLine"] = 1

@@ -9,7 +9,7 @@ import {
 } from './helpers/fake-dom.mjs';
 import { createApiClient } from '../shared/api.js';
 import { createLazyMermaidRenderer, createMarkdownDom, mathClose } from '../shared/md-dom.js';
-import { inspectMath, mathStructureError, normalizeMath } from '../shared/md-rules.js';
+import { divideTables, inspectMath, mathStructureError, normalizeMath, plainTables, planTable } from '../shared/md-rules.js';
 import { composePage } from '../translate/stages.js';
 import {
   classifyPreviewPath, createDocumentSource, createPdfLibraryLoader, previewFileUrl,
@@ -381,6 +381,54 @@ test('md-dom tables: math pipes stay in one cell, extra body column is kept, num
   const firstRow = byTag(byTag(wide, 'tbody')[0], 'tr')[0];
   assert.equal(byTag(firstRow, 'td')[2].className, 'tp-num');
   assert.equal(byTag(firstRow, 'td')[1].className, '');
+});
+
+test('md-dom tables: spanning cells, rules, dashes and a first group without a label', () => {
+  const { render } = makeMd();
+  const table = (md) => {
+    const host = render(md);
+    const rows = byTag(byTag(host, 'tbody')[0], 'tr');
+    return { rows, cells: (i) => byTag(rows[i], 'td').map((td) => [td.textContent, Number(td.getAttribute('colspan') || 1), td.className]), groups: rows.map((tr) => tr.className === 'tp-grp') };
+  };
+  const body = [
+    '| 速度 | 车型 | $n$ | 质量 | 能耗 |',
+    '|---|---|---|---|---|',
+    '| | 基准 | --- | 11.2 | 3.3 |',
+    '| 80% | **甲** | 8 | $\\mathbf{0.3}$ | 2.1 |',
+    '| | 乙 | 32 | 1.1 | 1.0 |',
+    '| 90% | \\textbf{甲} | 16 | 0.6 | 3.3 |',
+    '| | 乙 | \\multicolumn{3}{c}{未达到} |',
+  ];
+  const t = table(body.join('\n'));
+  assert.deepEqual(t.cells(0)[2], ['\u2014', 1, 'tp-num']);
+  assert.deepEqual(t.cells(4), [['', 1, 'tp-num'], ['乙', 1, ''], ['未达到', 3, 'tp-c']]);
+  assert.equal(byTag(t.rows[3], 'strong')[0].textContent, '甲');
+  assert.deepEqual(t.groups, [false, true, false, true, false], 'a blank first label still separates groups');
+
+  // Printed rules win over guessing, and empty cells under a spanning cell are not extra columns.
+  const ruled = table([...body.slice(0, 3), '| \\midrule |', ...body.slice(3, 6), '| \\hline 95% | 乙 | \\multicolumn{3}{c}{未达到} | | |', '| \\bottomrule |'].join('\n'));
+  assert.deepEqual(ruled.groups, [false, true, false, false, true]);
+  assert.deepEqual(ruled.cells(4), [['95%', 1, 'tp-num'], ['乙', 1, ''], ['未达到', 3, 'tp-c']]);
+
+  // Code and math that merely mention these commands are left alone.
+  assert.deepEqual(table('| a | b |\n|---|---|\n| `\\multicolumn{2}{c}{x}` | `---` |').cells(0).map(([x, n]) => [x, n]), [['\\multicolumn{2}{c}{x}', 1], ['---', 1]]);
+
+  assert.equal(plainTables(['| 乙 | \\multicolumn{3}{c}{未达到} | | |', '| \\midrule |', '| a | b |'].join('\n')), '| 乙 | 未达到 |  |  |\n| a | b |');
+});
+
+test('emphasis closes next to Chinese text and punctuation, and LaTeX styles in cells become Markdown', () => {
+  const { render } = makeMd();
+  const marked = (md) => { const host = render(md); return [host.textContent, ...['strong', 'em', 'code'].map((tag) => byTag(host, tag).map((n) => n.textContent).join('/'))]; };
+  assert.deepEqual(marked('这是**重点：**后面的字'), ['这是重点：后面的字', '重点：', '', '']);
+  assert.deepEqual(marked('**假设 1.**设其有界，所谓*“可分”*的情形'), ['假设 1.设其有界，所谓“可分”的情形', '假设 1.', '“可分”', '']);
+  assert.deepEqual(marked('**收敛。***证明*如下，用`fft`计算'), ['收敛。证明如下，用fft计算', '收敛。', '证明', 'fft']);
+  assert.deepEqual(marked('***粗斜体。***后文'), ['粗斜体。后文', '粗斜体。', '粗斜体。', '']);
+  assert.deepEqual(marked('面积 3 * 4 * 5，乘号 * 不变'), ['面积 3 * 4 * 5，乘号 * 不变', '', '', '']);
+  assert.deepEqual(marked('English **bold.**Next stays as CommonMark has it'), ['English **bold.**Next stays as CommonMark has it', '', '', '']);
+  const cells = byTag(render('| a | b | c |\n|---|---|---|\n| \\textbf{\\textit{甲}} | \\texttt{x_y} | \\textsc{Abc} \\emph{乙} |'), 'td');
+  assert.deepEqual(cells.map((td) => td.textContent), ['甲', 'x_y', 'Abc 乙']);
+  assert.deepEqual(['strong', 'em'].map((tag) => byTag(cells[0], tag).length), [1, 1]);
+  assert.deepEqual([byTag(cells[1], 'code').length, byTag(cells[2], 'em')[0].textContent], [1, '乙']);
 });
 
 test('md-dom [[FIGURE]] captions, CONT markers and algorithm fences', () => {
@@ -1244,4 +1292,43 @@ test('#tpsplit uses relative delta on wide hitboxes, ignores second pointer, and
   assert.equal(storage.getItem('tp:split'), '70');
   assert.equal(split.classList.contains('is-dragging'), false);
   view.dispose();
+});
+
+test('tables: a page table without its divider line is still a table', () => {
+  const rows = ['| | Full | Boxes |', '| | room | $K = 4$ | $K = 8$ |', '| \\midrule |', '| Weight (kg) | 44.6 | 0.5 | 1.1 |', '| Cost | | 62 | **31** |'];
+  const divided = [rows[0], '| --- | --- | --- | --- |', ...rows.slice(1)];
+  assert.equal(divideTables(['Table 1: boxes.', ...rows, '', 'After.'].join('\n')), ['Table 1: boxes.', ...divided, '', 'After.'].join('\n'));
+  // The upper header line stops early: its last title stands over the remaining columns.
+  const { head, rows: body, groupRows } = planTable(divided);
+  assert.deepEqual(head.map((c) => c && [c.text, c.span]), [['', 1], ['Full', 1], ['Boxes', 2], null]);
+  assert.equal(head[2].align, 'tp-c');
+  assert.deepEqual([body.length, [...groupRows]], [3, [1]]);
+  // A rule printed above the header is no header.
+  assert.equal(divideTables('| \\toprule |\n| a | b |\n| 1 | 2 |'), '| a | b |\n| --- | --- |\n| 1 | 2 |');
+});
+
+test('tables: complete tables, code and single rows are left alone', () => {
+  for (const same of [
+    '| a | b |\n| --- | :-: |\n| 1 | 2 |', '| a | b |\n|---|---|\n| \\midrule |\n| 1 | 2 |',
+    '```\n| a | b |\n| 1 | 2 |\n```', '~~~~\n```\n| a | b |\n| 1 | 2 |\n~~~~', '| only | row |', 'f(x) = |x| and |y|', '| x |\n| y |', '',
+  ]) assert.equal(divideTables(same), same);
+  // Numbers below a short header are data: nothing says that its title spans them.
+  const { head } = planTable(['| | A |', '| --- | --- | --- |', '| g | 1 | 2 |', '| | 3 | 4 |']);
+  assert.deepEqual(head.map((c) => c.span), [1, 1, 1]);
+});
+
+test('tables: a title followed by blank cells stands over the columns named in the line below', () => {
+  const plan = (...lines) => planTable(lines).head.map((c) => c && [c.text, c.span]);
+  const sep = '| --- | --- | --- | --- | --- |';
+  assert.deepEqual(plan('| Box | Blue | | Red | |', sep, '| | size | $W$ | size | $W$ |', '| A | 1 | 2 | 3 | 4 |'),
+    [['Box', 1], ['Blue', 2], null, ['Red', 2], null]);
+  // A blank title over a blank name stays a column of its own, and a surplus blank cell is dropped.
+  assert.deepEqual(plan('| | Total | Blue | | | |', sep, '| | | $K = 4$ | $K = 8$ | $K = 9$ |', '| A | 1 | 2 | 3 | 4 |'),
+    [['', 1], ['Total', 1], ['Blue', 3], null, null]);
+  // The line lost the blank over the sizes; a percentage can name a column too.
+  assert.deepEqual(plan('| Box | Blue | | Red |', sep, '| | size | 85% | 90% | Acc. |', '| A | 1 | 2 | 3 | 4 |'),
+    [['Box', 1], ['', 1], ['Blue', 2], null, ['Red', 1]]);
+  // One header line only: blanks are blanks.
+  assert.deepEqual(plan('| Box | Blue | | Red | |', sep, '| A | 1 | 2 | 3 | 4 |').map((c) => c[1]), [1, 1, 1, 1, 1]);
+  assert.deepEqual(plan('| Box | Blue | | Red | |', sep, '| | 0.5 | 2% | 3 | 4 |').map((c) => c[1]), [1, 1, 1, 1, 1]);
 });

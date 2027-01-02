@@ -241,6 +241,11 @@ class WatchHub:
         self._seq = 0
         self._subscribers: set[WatchSubscription] = set()
 
+    @property
+    def subscriber_count(self) -> int:
+        """Open subscriptions, including clients that went away without closing theirs yet."""
+        return len(self._subscribers)
+
     def publish(self, event: str, data: Any) -> WatchEvent:
         frame = WatchEvent(seq=self._seq + 1, event=event, data=copy.deepcopy(data))
         overflowing = {

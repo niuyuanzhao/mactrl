@@ -166,6 +166,10 @@ mcp_servers:
     type: http
     url: http://127.0.0.1:8850/mcp/compute
     purpose: Deterministic multi-engine math computation (SymPy/SciPy, SageMath+FriCAS, Lean 4 verify/goal) and a library of saved, tested code.
+  webui:
+    type: http
+    url: http://127.0.0.1:8850/mcp/webui
+    purpose: Put files in front of the user in the browser workspace they have open, and see which device displays them.
 claude_settings_fragment: {}
 uninstall:
   - [workspace-ctl, codeserver, uninstall, --profile, "{profile}"]

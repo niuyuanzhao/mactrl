@@ -426,10 +426,12 @@ export function mountTranslateView({
       cacheClient().deleteLocal(unitCacheKey(u));
       u.en = '';
     }
-    queue?.add([u]);
+    // The server keeps a copy too: reading the page again must not end at the same answer.
+    queue?.add([u], dropCache);
   }
 
-  // Keep u.en, clear the stored translation, and re-run only stage 2 for this page.
+  // Keep u.en, clear the stored translation, and re-run only stage 2 for this page. When that did not
+  // help, the transcription itself may be at fault: the next try reads the page again.
   async function retryStageTwo(u, zhEl, tip) {
     if (u.retryingStageTwo) return;
     tip?.remove();
@@ -439,6 +441,9 @@ export function mountTranslateView({
     Object.assign(u, { zh: '', hit: false, enqueued: false, ovTaken: false, ovOpen: false, ovOpenDone: false });
     const q = queue;
     q?.remove([u]);
+    const again = Boolean(u.stageTwoRetried);
+    u.stageTwoRetried = !again;
+    if (again) { retryUnit(u, { dropCache: true }); return; }
     u.retryingStageTwo = true;
     if (u.en && u.ckey) {
       const key = unitCacheKey(u);

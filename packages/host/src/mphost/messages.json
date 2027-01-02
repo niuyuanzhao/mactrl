@@ -1,0 +1,13 @@
+{
+  "messages": {
+    "folder_access.service": "终端文件访问",
+    "folder_access.stuck.title": "终端里的会话读不了 {folders}",
+    "folder_access.stuck.detail": "授权还在，但 macOS 把一次内部错误记成了拒绝；自动重置没有解开。受影响的是 tmux 里的所有窗口。",
+    "folder_access.stuck.action": "到「系统设置 › 隐私与安全性 › 完全磁盘访问」，把 {app} 关掉再打开；提示退出时选「稍后」。",
+    "folder_access.missing.title": "{app} 没有权限读 {folders}",
+    "folder_access.missing.detail": "终端和它的宿主程序都读不了，授权可能已被关闭。",
+    "folder_access.missing.action": "到「系统设置 › 隐私与安全性 › 完全磁盘访问」打开 {app}。",
+    "folder_access.recovery.title": "终端文件访问已恢复",
+    "folder_access.recovery.detail": "tmux 里的窗口又能读这些文件夹了。"
+  }
+}

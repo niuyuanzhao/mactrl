@@ -20,6 +20,7 @@ MANAGED_SERVERS: dict[str, dict[str, Any]] = {
     "ConceptKnowledge": {"type": "stdio", "command": "kb-mcp-server", "args": [], "env": {}},
     "ConceptExplain": {"type": "stdio", "command": "explain-mcp-server", "args": [], "env": {}},
     "compute": {"type": "http", "url": "http://127.0.0.1:8850/mcp/compute"},
+    "webui": {"type": "http", "url": "http://127.0.0.1:8850/mcp/webui"},
 }
 # Registered by the phase of the feature they belong to, only while that feature is configured.
 OPTIONAL_SERVERS: dict[str, dict[str, Any]] = {
@@ -31,6 +32,7 @@ MANAGED_PURPOSE = {
     "ConceptKnowledge": "个人知识库：仅在用户明确要求时读取或写入当前任务相关内容",
     "ConceptExplain": "概念讲解候选：提交当前轮的明确概念理解请求，由宿主验证后受理",
     "compute": "确定性多引擎数学计算（SymPy/SciPy、SageMath+FriCAS、Lean 4 编译与交互 Goal）与可执行制品库",
+    "webui": "操作工作台网页：把文件开到用户正在看的设备上，并查明哪台设备真的显示了",
     "memory": "个人记忆：跨项目的规矩、技能和历史对话，可逐条查看、修改和撤回",
 }
 

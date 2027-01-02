@@ -22,11 +22,12 @@ import { createAskPopover, previewRefForRel } from '../shared/ask-pop.js';
 import { createFileBrowser } from '../files/browser.js';
 import { mountFileActions } from '../files/actions.js';
 import { mountSessionsList, reattachSession } from '../files/sessions.js';
-import { createOpenFilesController } from '../preview/open-files.js';
+import { createOpenFilesController, pvPath } from '../preview/open-files.js';
 import { createPreviewReloadController } from '../preview/reload.js';
 import { wireReadingSurface } from '../preview/reading-surface.js';
 import { isPopoutWindow } from '../preview/popout.js';
 import { createReadingSync } from '../preview/reading.js';
+import { createUiControl, deviceName } from './ui-control.js';
 import { createDocumentSource, createPdfLibraryLoader } from '../preview/source.js';
 import { createMarkdownDom } from '../shared/md-dom.js';
 import { mountTerminalView } from '../views/terminal-view.js';
@@ -51,6 +52,8 @@ import { createLayoutStudio } from '../views/layout-studio.js';
 
 const SYS_HIDDEN_OUTPUT_LIMIT = 256 * 1024;
 const COPY_FRESH_MS = 10 * 60 * 1000;
+// Positions anchor at 35% of the pane's height; this fraction of a page puts its top near the pane's top.
+const PAGE_TOP_REL = 0.3;
 const TERMINAL_ASK = Object.freeze({
   empty: '请先选择或复制终端内容',
   unavailable: '讲解栏不可用',
@@ -2089,8 +2092,49 @@ export async function createWorkspaceShell({
     },
   });
 
+  /** Show a file for an agent; null once it is displayed, otherwise why it is not. */
+  async function showForAgent(rel, name, { page, line } = {}) {
+    const target = pvPath(rel);
+    const before = filesPreviewView?.activeDocument;
+    const same = before?.rel === target && before.kind !== 'error';
+    await openPreviewTarget(target, name, { page, line });
+    // The agent shows a file again after changing it.
+    if (same && !page && !line) await filesPreviewView?.reloadPreview?.();
+    const active = filesPreviewView?.activeDocument;
+    if (!active || active.rel !== target) return 'another file was opened instead';
+    return active.kind === 'error' ? 'the preview could not load it' : null;
+  }
+
+  const uiControl = createUiControl({
+    api,
+    document: doc,
+    window: win,
+    isDetached: isDetachedSurface,
+    device: deviceName(win?.navigator, { standalone: standalone?.matches === true || win?.navigator?.standalone === true }),
+    scheduleTimer,
+    hooks: {
+      isNarrow: isNarrowLayout,
+      isPopped: () => previewPopped,
+      views: () => {
+        if (isDetachedSurface) return ['preview'];
+        const names = { term: 'terminal', files: 'files', preview: 'preview', explain: 'explainer' };
+        if (isNarrowLayout()) return [names[mobilePane]];
+        return ['terminal', ...['files', 'preview', 'explain'].filter((pane) => pref[pane] && !(pane === 'preview' && previewPopped)).map((pane) => names[pane])];
+      },
+      file: () => filesPreviewView?.activeDocument?.rel ?? null,
+      open: showForAgent,
+      go: (view) => {
+        const pane = { terminal: 'term', files: 'files', preview: 'preview', explainer: 'explain' }[view];
+        if (isNarrowLayout()) selectPane(pane);
+        else if (pane !== 'term') togglePane(pane, { force: true });
+      },
+    },
+  });
+  bag.add(() => uiControl.dispose());
+
   const readingSync = createReadingSync({
     api,
+    control: uiControl,
     watchFactory,
     openFiles,
     storage: win?.localStorage ?? null,
@@ -2106,17 +2150,22 @@ export async function createWorkspaceShell({
   listen(doc, 'pointerdown', () => { linkGesture += 1; }, true);
   listen(doc, 'keydown', () => { linkGesture += 1; }, true);
 
-  async function openPreviewTarget(target, name, { line } = {}, isCurrent = () => true) {
-    const jump = Number.isSafeInteger(line) && line > 0;
+  async function openPreviewTarget(target, name, { line, page } = {}, isCurrent = () => true) {
+    const toPage = Number.isSafeInteger(page) && page > 0;
+    const jump = toPage || (Number.isSafeInteger(line) && line > 0);
     // A detached preview's open message carries a path only; keep a line-targeted open local.
     if (jump && previewPopped) await readingSurface?.pullBack();
     if (!isCurrent()) return null;
-    if (isNarrowLayout()) selectPane('preview');
-    else if (!pref.preview && !previewPopped) togglePane('preview', { force: true });
+    // A separate window is the preview: it has no other pane to leave.
+    if (!isDetachedSurface) {
+      if (isNarrowLayout()) selectPane('preview');
+      else if (!pref.preview && !previewPopped) togglePane('preview', { force: true });
+    }
     const opts = jump ? {
       mapPos: (pos) => {
         if (!isCurrent() || filesPreviewView?.activeDocument?.rel !== target) return pos;
         const { kind, text } = filesPreviewView.activeDocument;
+        if (toPage) return kind === 'pdf' ? { v: 1, view: 'pdf', at: { page, rel: PAGE_TOP_REL } } : pos;
         if (kind !== 'text' || !text) return pos;
         let off = 0;
         for (let n = 1; n < line; n++) {
@@ -3656,6 +3705,7 @@ export async function createWorkspaceShell({
     }
 
     if (!connectEarly) startCoreConnections();
+    void uiControl.catchUp();
   } catch (err) {
     dispose();
     throw err;

@@ -20,6 +20,7 @@ dependencies = [
     "mactrl-notifications>=0.2.0,<0.3.0",
     "mactrl-transcripts>=0.2.0,<0.3.0",
     "mactrl-voice>=0.2.0,<0.3.0",
+    "mcp>=2.0",
     "nbconvert>=7.0",
     "nbformat>=5.9",
     "ptyprocess>=0.7",

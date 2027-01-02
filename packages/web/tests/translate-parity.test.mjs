@@ -298,6 +298,65 @@ test('foldCont joins math-interrupted sentences; pairUp restores the order', () 
   assert.equal(table.send[0], 'A long unfinished sentence that is interrupted by a table and keeps going here.');
 });
 
+test('foldCont: a cut sentence goes on after every equation in between, and never with another equation', () => {
+  const open = 'The height of the tower over the harbour at noon is given by the two relations\n[[EQ-CONT]]';
+  const blocks = [open, '$$h=2a$$', '$$a=3b$$', 'where b is the length of the shadow.', 'Next paragraph.'];
+  const { send, plan } = foldCont(blocks);
+  assert.deepEqual(plan.map((p) => p.kind), ['join', 'plain']);
+  assert.deepEqual([plan[0].parts, plan[0].eq], [[0, 3], [1, 2]]);
+  const reply = '塔高由下面两式给出\n\n$$h=2a$$\n\n$$a=3b$$\n\n其中 b 是影长。';
+  const { zh } = pairUp(blocks, plan, new Map([[1, reply], [2, '下一段。']]));
+  assert.deepEqual(zh, [reply, '', '', '', '下一段。']);
+  assert.equal(send.length, 2);
+  // Nothing goes on: each block stands alone, so the sentence can still be translated.
+  for (const rest of [[], ['## Next section'], ['```\ncode\n```']]) {
+    const alone = foldCont([open, '$$h=2a$$', '$$a=3b$$', ...rest]);
+    assert.equal(alone.plan.every((p) => p.kind === 'plain'), true);
+  }
+});
+
+test('stage 1: a statement written as one formula per printed line becomes a paragraph again', () => {
+  const lead = 'Let $b$ be the length of the shadow.\n[[EQ-CONT]]';
+  const lines = [
+    '$$\\text{Theorem 4 (Height of the tower).} \\text{ Let } b \\ge 1 \\text{ and } h = \\max_i b_i. \\text{ Under Condi-}\n$$',
+    '$$\\text{tions 2–3, every tower with a flat roof } (r_i = \\{1, \\dots, N\\}) \\text{ and a wall of height}\n$$',
+    '$$\\quad \\eta = \\sqrt{b / (hN)} \\text{ or more satisfies}$$',
+  ];
+  const en = canonS1(`@@B\n${[lead, ...lines, '$$h \\le 2b. \\tag{7}$$', 'Done.'].join('\n@@B\n')}`);
+  assert.deepEqual(parseEnBlocks(en), [
+    'Let $b$ be the length of the shadow.',
+    'Theorem 4 (Height of the tower). Let $b \\ge 1$ and $h = \\max_i b_i$. Under Conditions 2–3, every tower with a flat roof '
+      + '$(r_i = \\{1, \\dots, N\\})$ and a wall of height $\\eta = \\sqrt{b / (hN)}$ or more satisfies',
+    '$$h \\le 2b. \\tag{7}$$',
+    'Done.',
+  ]);
+  assert.equal(canonS1(en), en, 'stable');
+  const styled = canonS1('@@B\n$$\\textbf{Theorem 4.} \\textit{ Every tower in the old harbour has height } h_i$$');
+  assert.equal(parseEnBlocks(styled)[0], '**Theorem 4.** *Every tower in the old harbour has height* $h_i$');
+});
+
+test('a table stored without its divider line is repaired in both languages', () => {
+  const body = (a, b) => `Table 1: boxes in the store room.\n| | ${a} |\n| \\midrule |\n| ${b} | 2 |\n| x | 3 |`;
+  const env = unpackEnv({ v: 6, s2v: 8, en: `@@B\n${body('Count', 'Blue boxes')}`, zh: `@@1\n${body('数量', '蓝色箱子')}` });
+  assert.equal(env.reason, null);
+  assert.match(env.stage1, /\| \| Count \|\n\| --- \| --- \|\n\| \\midrule \|/);
+  assert.match(env.stage2, /\| \| 数量 \|\n\| --- \| --- \|\n\| \\midrule \|/);
+});
+
+test('stage 1: real equations keep their words inside the formula', () => {
+  for (const eq of [
+    '$$\\text{Attention}(Q, K, V) = \\text{softmax}(QK^\\top) V$$',
+    '$$\\text{minimize } f(x) \\quad \\text{subject to } g(x) \\le 0$$',
+    '$$f(x) = \\begin{cases} 1 & \\text{if the tower stands on the western side of the harbour} \\\\ 0 & \\text{otherwise} \\end{cases}$$',
+    '$$h = \\text{the height of the tower at noon on a clear day} \\tag{3}$$',
+    '$$r = \\frac{\\text{number of towers that are taller than the wall}}{\\text{number of towers}}$$',
+    '$$\\left( \\text{all towers that stand in the old harbour} \\right)^2$$',
+  ]) {
+    const en = `@@B\n${eq}\n@@B\n${eq}`;
+    assert.deepEqual(parseEnBlocks(canonS1(en)), parseEnBlocks(en), eq);
+  }
+});
+
 test('sentence rule: masked math, decimals, abbreviations, emphasis closers and single initials', () => {
   const at = (s) => sentenceEnds(s).map((e) => s.slice(0, e.end));
   assert.deepEqual(at('A value of 0.0308 holds. Next one.'), ['A value of 0.0308 holds.', 'A value of 0.0308 holds. Next one.']);
@@ -933,7 +992,7 @@ test('pages: four paint states, yellow block retry resends one block, whole-page
   assert.equal(byClass(blocks[1], 'tp-src')[0].textContent, english('Alpha'));
   const retry = byClass(blocks[2], 'tp-blk-retry')[0];
   assert.equal(retry.textContent, '重新翻译此段');
-  assert.equal(byClass(zh, 'tp-page-retry2')[0].textContent, '重新翻译本页第二段');
+  assert.equal(byClass(zh, 'tp-page-retry2')[0].textContent, '重新翻译本页');
 
   stage2Mode = 'ok';
   const before = server.translateBodies().length;
@@ -964,6 +1023,20 @@ test('pages: four paint states, yellow block retry resends one block, whole-page
   assert.deepEqual(after.filter((c) => c.path === '/api/translate').map((c) => c.body.stage), [2]);
   assert.equal(after.some((c) => c.body.get), false, 'explicit retry skips the cache read-back');
   assert.equal(byClass(byClass(container.children[0], 'tp-zh')[0], 'tp-fallback').length, 0);
+
+  // A block that stage 2 keeps refusing may come from a bad transcription: the second try reads the page again.
+  stage2Mode = 'echo-beta';
+  view.setDocument({ kind: 'pdf', rel: 'third.pdf', name: 'third.pdf', doc: fakePdf([[textItem('Third page body.', 50, 700, { eol: true })]], 'fp-3') });
+  await settle(30);
+  const stages = async () => {
+    const from = server.translateBodies().length;
+    byClass(byClass(container.children[0], 'tp-zh')[0], 'tp-page-retry2')[0].click();
+    await settle(30);
+    return server.translateBodies().slice(from).map((b) => b.stage);
+  };
+  assert.equal((await stages()).includes(1), false);
+  assert.equal((await stages())[0], 1);
+  assert.equal((await stages()).includes(1), false, 'and the one after that starts over');
   assert.equal(noInnerHtml(container), true);
   view.dispose();
 });
@@ -1484,7 +1557,7 @@ test('a dropped closing $ is repaired without a request, live and from the cache
 test('cache admission: bad cached EN triggers CAS delete and full rerun; bad cached ZH triggers CAS downgrade keeping EN', async () => {
   const goodEn = `@@B\n${english('Alpha')} with $\\phi \\in \\mathbb{C}^n$.`;
   const badZhEnv = packEnv({ en: goodEn, zh: `@@1\n${ZH} $\\phi \\in \\C^n$。` });
-  const badEnEnv = JSON.stringify({ v: 6, s2v: 7, en: '@@B\n$$unclosed', zh: `@@1\n${ZH}`, ov: 0, ovt: '' });
+  const badEnEnv = JSON.stringify({ v: 6, s2v: 8, en: '@@B\n$$unclosed', zh: `@@1\n${ZH}`, ov: 0, ovt: '' });
 
   // Case 1: valid EN + corrupt ZH on server -> CAS downgrade to stage-1-only, re-runs stage 2 only.
   const srvZh = fakeServer({ translate: (body) => s2Reply(body, () => `${ZH} $\\phi \\in \\mathbb{C}^n$。`) });

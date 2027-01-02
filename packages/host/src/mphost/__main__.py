@@ -1,14 +1,16 @@
-"""Entry points run by launchd jobs: the retired-anchor keeper and the one-shot tmux migration."""
+"""Entry points run by launchd jobs: the keeper (folder access, retired anchors) and the one-shot tmux migration."""
 
 from __future__ import annotations
 
 import json
 import os
 from pathlib import Path
+import time
 
 import typer
 
 from mpcore.launchd import LaunchdAdapter, ServiceSpec
+from mpcore.paths import state_dir
 from mpcore.tmux import TmuxTarget, probe_server_pid
 
 from mphost.anchors import (
@@ -18,6 +20,13 @@ from mphost.anchors import (
     responsible_pid,
     summarize_dependents,
     tree_descendants,
+)
+from mphost.folder_access import (
+    FolderAccess,
+    check_folder_access,
+    guard_folder_access,
+    programs_without_file,
+    refused_in_tmux,
 )
 from mphost.keeper import keeper_step
 from mphost.restart_stale import stale_executable
@@ -36,16 +45,28 @@ def _tmux_settings(settings_file: Path):
 
 @app.command()
 def keeper(settings_file: Path = typer.Option(..., "--settings", exists=True, dir_okay=False)) -> None:
-    """Boot out retired anchor jobs once nothing inside or outside their tree depends on them."""
+    """Keep the tmux tree able to read protected folders, and boot out retired anchor jobs nothing depends on."""
     settings = _tmux_settings(settings_file)
     tmux = settings.tmux
     adapter = LaunchdAdapter(expand(tmux.plist_dir), managed_labels=tmux.retired_labels)
     applications = settings.anchor.app.parent
     table = process_table()
+    target = TmuxTarget(socket=tmux.socket)
 
     def _live_tmux_owner() -> int | None:
-        server = probe_server_pid(TmuxTarget(socket=tmux.socket), tmux_bin=tmux.tmux_bin).pid
+        server = probe_server_pid(target, tmux_bin=tmux.tmux_bin).pid
         return responsible_pid(server) if server is not None else None
+
+    def _folder_access(retry: bool) -> FolderAccess:
+        return check_folder_access(
+            settings.anchor.bundle_id, probe=lambda: refused_in_tmux(target, tmux_bin=tmux.tmux_bin), home=Path.home(),
+            retry=retry, suspects=lambda: programs_without_file(_live_tmux_owner(), table),
+        )
+
+    access = guard_folder_access(settings.anchor.display_name, state_dir() / "daemon-health", check=_folder_access)
+    if access.state not in ("ok", "unknown"):
+        suspects = f"; running without a file on disk: {', '.join(access.suspects)}" if access.suspects else ""
+        typer.echo(f"{time.strftime('%F %T')} folder access {access.state}: {', '.join(access.folders)}{suspects}")
 
     outcomes = keeper_step(
         tmux.retired_labels,

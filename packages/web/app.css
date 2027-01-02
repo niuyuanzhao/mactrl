@@ -1591,6 +1591,31 @@ body.files-left-of-term #gutter-files:is(:hover, .is-dragging),
   cursor: pointer;
 }
 
+/* A file an agent opened while the user was busy: it waits here instead of taking the pane. */
+.ws-ui-notice {
+  position: fixed;
+  /* Below the top bar: the bottom edge belongs to the key bar of somebody who is typing. */
+  top: calc(var(--vtop) + var(--sat) + 54px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 63;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  box-sizing: border-box;
+  width: max-content;
+  max-width: min(94vw, 520px);
+  padding: 8px 8px 8px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--ctl-md-r);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 12px 32px var(--scrim);
+}
+.ws-ui-notice > span { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ws-ui-notice > button { flex: none; }
+.ws-touch-ui .ws-ui-notice > button { min-width: 56px; min-height: 40px; font-size: 14px; }
+
 /* In-place formulas over the terminal grid: a layer inside .xterm-screen that never takes the
    pointer; boxes are positioned in cells via GPU transforms by math-overlay.js and re-anchored on
    every settled frame. Containment isolates each cover's KaTeX DOM/SVG subtree from sibling paints. */

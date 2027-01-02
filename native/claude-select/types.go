@@ -540,7 +540,10 @@ func resolveSelfArgv(env map[string]string, home string) []string {
 	if configured := strings.TrimSpace(env["CLAUDE_SELECT_SELF"]); configured != "" {
 		return []string{configured}
 	}
-	if exe, err := os.Executable(); err == nil && exe != "" && filepath.Base(exe) == "claude-select" && isExecutableFile(exe) {
+	if launchedAs != "" && isExecutableFile(launchedAs) {
+		return []string{launchedAs}
+	}
+	if exe, err := os.Executable(); launchedAs == "" && err == nil && exe != "" && filepath.Base(exe) == "claude-select" && isExecutableFile(exe) {
 		return []string{exe}
 	}
 	// PATH decides (a user-local build shadows the Homebrew formula's copy); the fixed

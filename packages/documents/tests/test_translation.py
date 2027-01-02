@@ -24,8 +24,8 @@ _PROMPT_SHA256 = {
     "figure_geometry.txt": "7ed3aaa9ee7d88cda0bd37486bad325ed75b7d9bc225336eaa90a33e64efc40e",
     "furniture_ask.txt": "6c4aceeb1cc157fab460700a24f93c61e2c2676a0e2134ee33baeec689ce0487",
     "furniture_body.txt": "877ccacbca99e9a8b6fe6a89ba475aaf175ae66d8f8effeefeb15fd631132be4",
-    "stage1_transcribe.txt": "741280cc8b55f241bc8cf3e72c32d69479ad85adcbb7d5b1eb3613d17a3fbeb4",
-    "stage2_translate.txt": "138a8a8d263df4de052d354ec72d31c5691e2be395522ea9c6bc8281d6fb8553",
+    "stage1_transcribe.txt": "2f1f57589a8d752c749ebda521450e303ad88bffb9766047f779fd23ca77acc4",
+    "stage2_translate.txt": "33149a56990cc9ccf226851f6acfe3dd3b4aa8f206d5df2b4dc912e3e8feef16",
     "translate_text.txt": "8df30ceed53f4baa30ce524eddf36613d206d790475e9679acabedd45140a686",
 }
 _LEGACY_NAMES = {
@@ -185,11 +185,44 @@ def test_prompts_are_verbatim_data_files() -> None:
 
 @pytest.mark.skipif(not os.environ.get("MP_PARITY_LEGACY_ROOT"), reason="MP_PARITY_LEGACY_ROOT not set")
 def test_parity_probe_prompts_match_legacy_except_pdf_fence_rules() -> None:
-    rules = {
-        "stage1_transcribe.txt": "- Never wrap the output or a table in code fences, including ```markdown.\n"
-        "  Fences are only for actual pseudocode and source code.\n",
-        "stage2_translate.txt": "- Never wrap the reply or a table in code fences, including ```markdown.\n"
-        "  Keep fences only where the source block already has them.\n",
+    rules = {  # Added or changed text, and what the legacy prompt has there.
+        "stage1_transcribe.txt": [
+            ("- Never wrap the output or a table in code fences, including ```markdown.\n"
+             "  Fences are only for actual pseudocode and source code.\n",
+             ""),
+            ("- Use Markdown: #/##/### headings, - lists, | | tables. Keep the emphasis\n"
+             "  the page prints, in prose, lists, captions and table cells alike:\n"
+             "  **bold**, *italic*, ***bold italic***, `monospace`. Headings and table\n"
+             "  headers are bold by themselves, so add no ** there. A math variable is\n"
+             "  $x$, never *x*.\n",
+             "- Use Markdown: #/##/### headings, - lists, | | tables, **bold**.\n"),
+            (",\n  with the | --- | --- | line directly under its first header row. Without\n"
+             "  that line it is no table, and | \\midrule | never stands in for it.\n",
+             ".\n"),
+            ("  Markdown has no form for two things a table may print; write them so:\n"
+             "    a cell across N columns:  \\multicolumn{N}{c}{text}, then N-1 empty cells\n"
+             "    a rule between body rows: a row of its own, | \\midrule |\n"
+             "  Everything else in a cell is plain Markdown: a bold number is **0.28**,\n"
+             "  not $\\mathbf{0.28}$, and a printed dash is \u2014, not ---.\n",
+             ""),
+            ("- A theorem, lemma, definition, assumption or proof is a paragraph, even when it\n"
+             "  is printed in italics: **Theorem 1** (Name). *Let $T \\ge 1$ and ...*, one block\n"
+             "  with its math in $...$. $$...$$ is only for an equation printed on a line of its\n"
+             "  own. Never write a sentence as \\text{...} inside math.\n",
+             ""),
+        ],
+        "stage2_translate.txt": [
+            ("- Never wrap the reply or a table in code fences, including ```markdown.\n"
+             "  Keep fences only where the source block already has them.\n",
+             ""),
+            (" Copy | \\midrule | rows and the\n"
+             "  \\multicolumn{N}{c}{...} wrapper as they are and translate only the text\n"
+             "  inside it. A dash cell stays a dash.\n"
+             "- Keep the emphasis on the words it covers, in prose, lists, captions and\n"
+             "  table cells alike: **bold**, *italic*, ***bold italic*** and `monospace`\n"
+             "  in the source mark the same words in the translation.\n",
+             "\n"),
+        ],
     }
     server = Path(os.environ["MP_PARITY_LEGACY_ROOT"]) / "workspace" / "server.py"
     tree = ast.parse(server.read_text(encoding="utf-8"))
@@ -201,9 +234,9 @@ def test_parity_probe_prompts_match_legacy_except_pdf_fence_rules() -> None:
     assert set(found) == set(_PROMPT_SHA256)
     for name, text in found.items():
         prompt = tc.load_prompt(name)
-        if name in rules:
-            assert prompt.count(rules[name]) == 1, name
-            prompt = prompt.replace(rules[name], "")
+        for rule, legacy in rules.get(name, []):
+            assert prompt.count(rule) == 1, name
+            prompt = prompt.replace(rule, legacy)
         assert prompt == text, name
 
 

@@ -5,34 +5,25 @@ from __future__ import annotations
 import asyncio
 from functools import partialmethod
 import json
-import logging
 import os
 from pathlib import Path
 import re
 from typing import Annotated, Any
 
-from mcp import types
-from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
-from mcp.server.streamable_http import check_accept_headers
-from mcp.shared.exceptions import MCPError
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
-from pydantic_core import from_json
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from tornado import web
 
 from mpcore.scoped_fs import open_scoped_root, read_scoped_asset
 from mpcore.watch import SseEvent, SseFramer
-from mpcompute.mcp_server import INSTRUCTIONS, SERVER_NAME, create_compute_mcp_server
+from mpcompute.mcp_http import load_json, mcp_http_handler
+from mpcompute.mcp_server import create_compute_mcp_server
 from mpcompute.operations import COMPUTE_OPERATIONS, ComputeOperation, JobCancelRequest, JobWaitRequest
 from mpcompute.service import ComputeService
 
-_LOG = logging.getLogger(__name__)
 _TIMEOUT = Annotated[float, Field(gt=0, allow_inf_nan=False)]
 _FILENAME = re.compile(r"[A-Za-z0-9._-]+\.png")
 _OUTPUT_URL = "/api/compute/output/"
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-_PROTOCOL_VERSIONS = frozenset({"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"})
-_DEFAULT_PROTOCOL_VERSION = "2025-03-26"
-_JSON_VALUE = TypeAdapter(JsonValue, config=ConfigDict(allow_inf_nan=False))
 
 
 class ComputeSettings(BaseModel):
@@ -53,11 +44,6 @@ class ComputeSettings(BaseModel):
     julia_idle_timeout_s: _TIMEOUT = 600.0
 
 
-def _load_json(body: bytes | bytearray) -> JsonValue:
-    # The parser rejects malformed Unicode and non-JSON literals; the adapter rejects exponent overflow.
-    return _JSON_VALUE.validate_python(from_json(body, allow_inf_nan=False))
-
-
 def _read_output(root: Path, filename: str) -> bytes:
     if not _FILENAME.fullmatch(filename):
         raise ValueError("Invalid PNG filename")
@@ -69,10 +55,6 @@ def _read_output(root: Path, filename: str) -> bytes:
     if not data.startswith(_PNG_SIGNATURE):
         raise ValueError("Output is not a PNG file")
     return data
-
-
-def _dump_mcp(model: BaseModel) -> dict[str, Any]:
-    return model.model_dump(mode="json", by_alias=True, exclude_none=True)
 
 
 class ComputeBundle:
@@ -121,7 +103,6 @@ class ComputeBundle:
     def routes(self, context: Any) -> list[tuple]:
         """Return protected Tornado routes using the host's request handler base."""
         service = self._service
-        mcp_server = self._mcp_server
         base = context.base_handler
         make_route = context.route_factory
 
@@ -143,7 +124,7 @@ class ComputeBundle:
 
             async def _run_operation(self, op: ComputeOperation) -> None:
                 try:
-                    kwargs = op.validate(_load_json(self._body))
+                    kwargs = op.validate(load_json(self._body))
                 except ValidationError as exc:
                     error = exc.errors(include_input=False, include_context=False, include_url=False)[0]
                     field = ".".join(map(str, error["loc"]))
@@ -197,7 +178,7 @@ class ComputeBundle:
                 if not action:
                     raise web.HTTPError(405)
                 try:
-                    data = _load_json(self._body) if self._body else {}
+                    data = load_json(self._body) if self._body else {}
                     if action == "wait":
                         args = JobWaitRequest.model_validate(data)
                         job = await service.jobs.wait(job_id, args.wait_s, args.tail_chars)
@@ -273,99 +254,6 @@ class ComputeBundle:
                 self.set_header("Content-Type", "image/png")
                 self.finish(data)
 
-        class _Mcp(base):
-            def get(self) -> None:
-                self.set_header("Allow", "POST, DELETE")
-                self.set_status(405)
-                self.finish()
-
-            def delete(self) -> None:
-                self.set_status(204)
-                self.finish()
-
-            def _reply(self, value: dict[str, Any], status: int = 200) -> None:
-                self.set_status(status)
-                self.set_header("Content-Type", "application/json; charset=utf-8")
-                self.finish(json.dumps({"jsonrpc": "2.0", **value}, allow_nan=False))
-
-            def _error(self, code: int, message: str, request_id: str | int | None = None, status: int = 200) -> None:
-                self._reply({"id": request_id, "error": {"code": code, "message": message}}, status)
-
-            async def _call(self, params: dict[str, Any]) -> dict[str, Any]:
-                try:
-                    call = types.CallToolRequestParams.model_validate(params, strict=True)
-                except ValidationError:
-                    raise MCPError(code=types.INVALID_PARAMS, message="Invalid tool call parameters") from None
-                try:
-                    result = await mcp_server.call_tool(call.name, call.arguments or {})
-                except ToolError as exc:
-                    if isinstance(exc.__cause__, ValidationError):
-                        message = "Invalid tool arguments"
-                    elif isinstance(exc, UnexpectedToolError):
-                        _LOG.exception("Compute tool failed")
-                        message = "Tool execution failed"
-                    else:
-                        message = str(exc)
-                    result = types.CallToolResult(content=[types.TextContent(type="text", text=message)], is_error=True)
-                return _dump_mcp(result)
-
-            async def post(self) -> None:
-                content_type = self.request.headers.get("Content-Type", "").partition(";")[0].strip().lower()
-                if content_type != "application/json":
-                    self._error(types.INVALID_REQUEST, "Content-Type must be application/json", status=400)
-                    return
-                try:
-                    raw = _load_json(self._body)
-                except (ValueError, RecursionError):
-                    self._error(types.PARSE_ERROR, "Parse error", status=400)
-                    return
-                try:
-                    schema = types.JSONRPCNotification if isinstance(raw, dict) and "id" not in raw else types.JSONRPCRequest
-                    request = schema.model_validate(raw, strict=True)
-                except ValidationError:
-                    self._error(types.INVALID_REQUEST, "Invalid request", status=400)
-                    return
-                request_id = request.id if isinstance(request, types.JSONRPCRequest) else None
-                if request.method != "initialize":
-                    version = self.request.headers.get("MCP-Protocol-Version", _DEFAULT_PROTOCOL_VERSION)
-                    if version not in _PROTOCOL_VERSIONS:
-                        self._error(types.INVALID_REQUEST, "Unsupported MCP-Protocol-Version", request_id, 400)
-                        return
-                if self.request.headers.get("Accept") and not check_accept_headers(self.request)[0]:
-                    self._error(types.INVALID_REQUEST, "Client must accept application/json", request_id, 406)
-                    return
-                if isinstance(request, types.JSONRPCNotification):
-                    self.set_status(202)
-                    self.finish()
-                    return
-                params = request.params or {}
-                match request.method:
-                    case "initialize":
-                        version = params.get("protocolVersion", _DEFAULT_PROTOCOL_VERSION)
-                        if not isinstance(version, str):
-                            self._error(types.INVALID_PARAMS, "protocolVersion must be a string", request.id, 400)
-                            return
-                        result = {
-                            "protocolVersion": version if version in _PROTOCOL_VERSIONS else _DEFAULT_PROTOCOL_VERSION,
-                            "capabilities": {"tools": {"listChanged": False}},
-                            "serverInfo": {"name": SERVER_NAME, "version": "0.2.0"},
-                            "instructions": INSTRUCTIONS,
-                        }
-                    case "ping":
-                        result = {}
-                    case "tools/list":
-                        result = {"tools": [_dump_mcp(tool) for tool in await mcp_server.list_tools()]}
-                    case "tools/call":
-                        try:
-                            result = await self._call(params)
-                        except MCPError as exc:
-                            self._error(exc.error.code, exc.error.message, request.id)
-                            return
-                    case _:
-                        self._error(types.METHOD_NOT_FOUND, "Method not found", request.id)
-                        return
-                self._reply({"id": request.id, "result": result})
-
         library_actions = {
             "register": COMPUTE_OPERATIONS["library_register"],
             "call": COMPUTE_OPERATIONS["library_call"],
@@ -398,7 +286,7 @@ class ComputeBundle:
             (r"/api/compute/receipts", make_route(_Api, get=_receipts, name="_Receipts")),
             (r"/api/compute/receipts/([A-Za-z0-9_-]+)", make_route(_Api, get=_receipt, name="_Receipt")),
             (rf"{_OUTPUT_URL}([^/]+)", _Output),
-            (r"/mcp/compute/?", _Mcp),
+            (r"/mcp/compute/?", mcp_http_handler(base, self._mcp_server)),
         ]
 
     def close(self) -> None:

@@ -209,25 +209,23 @@ export function createMarkdownDom({
     const t = el('table');
     const head = el('thead');
     const hr = el('tr');
-    const { head: head0, rows, width, colClasses: colCls, groupRows: grp } = planTable(lines, {
+    const { head: head0, rows, colClasses: colCls, groupRows: grp } = planTable(lines, {
       latexDelims: Boolean(hooks?.latexDelims),
     });
-    const pad = (n) => Array(Math.max(0, n)).fill('');
-    head0.forEach((c, j) => {
-      const th = el('th', colCls[j]);
-      cellInline(c, th);
-      hr.appendChild(th);
+    const addCells = (cells, tag, row) => cells.forEach((c, j) => {
+      if (!c) return; // Covered by the spanning cell before it.
+      const cell = el(tag, c.span > 1 ? c.align : colCls[j]);
+      if (c.span > 1) cell.setAttribute('colspan', String(c.span));
+      cellInline(c.text, cell);
+      row.appendChild(cell);
     });
+    addCells(head0, 'th', hr);
     head.appendChild(hr);
     t.appendChild(head);
     const body = el('tbody');
     rows.forEach((r, i) => {
       const tr = el('tr', grp.has(i) ? 'tp-grp' : '');
-      r.concat(pad(width - r.length)).forEach((c, j) => {
-        const td = el('td', colCls[j]);
-        cellInline(c, td);
-        tr.appendChild(td);
-      });
+      addCells(r, 'td', tr);
       body.appendChild(tr);
     });
     t.appendChild(body);

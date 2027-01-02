@@ -3,12 +3,15 @@
 // Keys hash the content (paragraph text, or page number + neighbour hashes + page text layer), so
 // an edited file invalidates exactly the changed units and reopening hits 100% with no requests.
 import { classifyApiResult, KeyedWriteQueue } from '../shared/api.js';
-import { canonS1, repairStageTwo, stageOneError, stageTwoCacheError } from './stages.js';
+import { canonS1, parseEnBlocks, repairStageTwo, slotsMovedSinceV7, stageOneError, stageTwoCacheError } from './stages.js';
 
 /** Cache schema version; part of every key. 6: stage 1 transcribes one page with no neighbour context. */
 export const CACHE_VERSION = 6;
-/** Stage-2 version stored in the envelope; a mismatch keeps stage 1 and re-runs only stage 2. */
-export const STAGE2_VERSION = 7;
+/**
+ * Stage-2 version stored in the envelope; a mismatch keeps stage 1 and re-runs only stage 2. 8: a cut
+ * sentence skips every equation, table and figure up to its rest; 7 still counts on pages without one.
+ */
+export const STAGE2_VERSION = 8;
 /** Translation target sent to the server and embedded in keys. */
 export const TRANSLATE_TARGET = 'zh-Hans';
 const CACHE_MODEL = 'im-model';
@@ -84,7 +87,9 @@ export function unpackEnv(raw, { expectedS1Version = CACHE_VERSION, expectedS2Ve
   out.refplan = Array.isArray(env.refplan) ? env.refplan.filter((i) => Number.isInteger(i) && i >= 0) : null;
   out.cut = validCut(env.cut);
   if (env.zh === '' || env.zh === undefined) return { ...out, reason: 'stage1-only' };
-  if (!(out.s2v === expectedS2Version && out.s2v > 0)) return { ...out, reason: 'stage2-version' };
+  const current = out.s2v === expectedS2Version || (out.s2v === 7 && expectedS2Version === 8
+    && !slotsMovedSinceV7(parseEnBlocks(env.en), parseEnBlocks(stage1)));
+  if (!current || !(out.s2v > 0)) return { ...out, reason: 'stage2-version' };
   if (!hasText(env.zh)) return { ...out, reason: 'invalid-stage2' };
   const zh = repairStageTwo(stage1, env.zh, out);
   const s2Err = stageTwoCacheError(stage1, zh, out);

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -174,5 +175,6 @@ func Dispatch(argv []string, env map[string]string, runner RunnerFunc) int {
 }
 
 func main() {
+	keepExecutable(os.Args, os.Environ(), syscall.Exec)
 	os.Exit(Dispatch(os.Args[1:], nil, nil))
 }

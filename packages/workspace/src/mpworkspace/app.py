@@ -30,6 +30,7 @@ from mpworkspace.terminal import TerminalService
 from mpworkspace.terminal_routes import terminal_routes
 from mpworkspace.terminal_ws import TerminalSocketHandler
 from mpworkspace.tmux_ops import TmuxWorkspaceOps
+from mpworkspace.ui_control import UiControl, ui_control_routes
 from mpworkspace.ui_prefs import UiPrefsConflictError, UiPrefsStore
 from mpworkspace.ui_text import ui_text
 from mpworkspace.web_apps import WebAppsRegistry
@@ -209,6 +210,11 @@ def create_workspace_app(
     resolved_code_owner = code_owner if code_owner is not None else CodeOwnerService.for_config(config)
     ui_prefs_store = UiPrefsStore(config.resolved_ui_prefs_path())
     web_apps = WebAppsRegistry(config.resolved_web_apps_path(), base_port=config.public_port, serve_offset=serve_offset)
+    resolved_reading = reading_service if reading_service is not None else ReadingService(config)
+    work_pool = WorkPool(max_workers=8, queue_capacity=64)
+    ui_control = UiControl(
+        resolved_reading, config.docs_root, lambda index: work_pool.submit(resolved_tmux_ops.select_window, index, timeout=5.0),
+    )
     routes: list[tuple | routing.Rule] = [
         routing.Rule(_PathWsUpgradeMatcher(), _AppWsProxyHandler),
         (r"/apps/([a-z0-9][a-z0-9_-]*)(?:/(.*))?", _AppHttpProxyHandler),
@@ -219,6 +225,7 @@ def create_workspace_app(
         *site_routes(static_reader is not None),
         *file_routes(),
         *reading_http_routes(),
+        *ui_control_routes(ui_control),
         *terminal_routes(),
         (r"/api/code/owner/?", _CodeOwnerHandler),
     ]
@@ -254,11 +261,12 @@ def create_workspace_app(
             workspace_app_broker=CredentialBroker(),
             websocket_max_message_size=WS_MAX_MESSAGE_BYTES,
             workspace_terminal=resolved_terminal,
-            workspace_reading=reading_service if reading_service is not None else ReadingService(config),
+            workspace_reading=resolved_reading,
+            workspace_ui=ui_control,
             workspace_files=file_service if file_service is not None else _file_service(config, bundles),
             workspace_tmux_ops=resolved_tmux_ops,
             workspace_code_owner=resolved_code_owner,
-            workspace_pool=WorkPool(max_workers=8, queue_capacity=64),
+            workspace_pool=work_pool,
             workspace_bg_pool=WorkPool(max_workers=4, queue_capacity=32),
             workspace_sockets={},
             workspace_bundles=mounted_bundles,

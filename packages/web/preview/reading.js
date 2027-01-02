@@ -65,6 +65,7 @@ export function createReadingSync({
   now = () => Date.now(),
   raf = null,
   followIdleMs = FOLLOW_IDLE_MS,
+  control = null,
 } = {}) {
   if (!api || typeof api.postJson !== 'function') throw new TypeError('Expected an API client.');
   const nextFrame = typeof raf === 'function' ? raf : (fn) => timers.setTimeout(fn, 16);
@@ -702,6 +703,7 @@ export function createReadingSync({
   }
 
   function resync() {
+    void control?.catchUp();
     void openFiles?.refresh?.();
     void syncNewer();
     kickFollow();
@@ -727,6 +729,8 @@ export function createReadingSync({
         openList = d;
         openFiles?.applyWatchSnapshot?.(d);
         publish('open_list');
+      } else if (d.kind === 'ui') {
+        control?.onEvent(d);
       } else if (d.kind === 'resync') {
         resync();
       } else {

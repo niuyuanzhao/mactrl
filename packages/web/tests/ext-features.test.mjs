@@ -11,7 +11,7 @@ const turn = () => new Promise((resolve) => setImmediate(resolve));
 const source = 'abcdefghij '.repeat(8).trim();
 // Stage-1 output always carries the anchored @@B block separator; envelopes without it are refused.
 const stage1 = `${source}\n@@B\nSecond block.`;
-const envelope = (en, zh = '') => ({ v: 6, s2v: 7, en: en === source ? stage1 : en, zh, src: 'paper.pdf' });
+const envelope = (en, zh = '') => ({ v: 6, s2v: 8, en: en === source ? stage1 : en, zh, src: 'paper.pdf' });
 const translated = '这是一段用来验证译文缓存的中文正文。';
 
 function cacheHarness(post) {
@@ -133,8 +133,8 @@ test('cache writes use the legacy envelope shape; stage-1-only writes carry the 
   assert.equal((await cache.putPage('page', envelope(source, translated))).ok, true);
   assert.equal((await cache.putPage('page', envelope(source))).ok, true);
   assert.deepEqual(calls.map(({ put: [item] }) => item.v), [
-    JSON.stringify({ v: 6, s2v: 7, en: stage1, zh: translated, ov: 0, ovt: '' }),
-    JSON.stringify({ v: 6, s2v: 7, en: stage1, zh: '', ov: 0, ovt: '' }),
+    JSON.stringify({ v: 6, s2v: 8, en: stage1, zh: translated, ov: 0, ovt: '' }),
+    JSON.stringify({ v: 6, s2v: 8, en: stage1, zh: '', ov: 0, ovt: '' }),
   ]);
   assert.deepEqual(calls.map(({ put: [item] }) => item.src), ['paper.pdf', 'paper.pdf']);
   for (const raw of [{ v: 6, en: stage1 }, { ...envelope(source), s2v: 0 }, { ...envelope(source), en: source + ' no separator' }]) {
@@ -148,8 +148,8 @@ test('envelopes reject malformed and unversioned entries while retaining reusabl
   for (const raw of ['legacy data', '{', '[]', null, { en: source, zh: translated }, { v: 6, en: 8 }]) {
     assert.equal(unpackEnv(raw).valid, false);
   }
-  assert.equal(unpackEnv({ v: 6, s2v: 7, en: source, zh: translated }).reason, 'bad-protocol');
-  for (const s2v of [undefined, 8, '7', 6.5]) {
+  assert.equal(unpackEnv({ v: 6, s2v: 8, en: source, zh: translated }).reason, 'bad-protocol');
+  for (const s2v of [undefined, 9, '8', 6.5]) {
     const parsed = unpackEnv(JSON.stringify({ ...envelope(source, translated), s2v }));
     assert.equal(parsed.valid, true);
     assert.equal(parsed.stage1, stage1);
@@ -174,6 +174,13 @@ test('envelopes reject malformed and unversioned entries while retaining reusabl
   assert.equal(rejected.reason, 'envelope-version');
   assert.equal(unpackEnv(unsupported, { expectedS1Version: 1 }).stage2, translated);
   assert.equal(unpackEnv({ ...envelope(source, translated), s2v: 7 }, { expectedS2Version: 7 }).stage2, translated);
+  // Version 7 numbered its slots the same way unless something stood between a cut sentence and its rest.
+  const v7 = (blocks) => unpackEnv({ ...envelope(source, translated), en: `@@B\n${blocks.join('\n@@B\n')}`, s2v: 7 });
+  const open = 'The long sentence that is interrupted here and goes on after the display is\n[[EQ-CONT]]';
+  assert.equal(v7([source, '$$a=b$$', 'Another paragraph.']).stage2, translated);
+  assert.equal(v7([source, open, '$$a=b$$', 'where a is the total.']).stage2, translated);
+  assert.equal(v7([source, open, '$$a=b$$', '$$c=d$$', 'where a is the total.']).reason, 'stage2-version');
+  assert.equal(v7([source, '$$\\text{Every box in the store room was counted twice } n > 2$$']).reason, 'stage2-version');
 });
 
 test('prose threshold ignores math and code; the cache client refuses non-current stage-2 versions', async () => {
@@ -185,7 +192,7 @@ test('prose threshold ignores math and code; the cache client refuses non-curren
     { checkable: true, echoed: true, asciiLetters: 80 });
   assert.equal(checkableProse('\\begin{align*}' + 'x'.repeat(90) + '\\end{align*}', '').asciiLetters, 0);
   const { cache, calls } = cacheHarness();
-  assert.equal((await cache.putPage('page-1', { ...envelope(source), s2v: '7' })).kind, 'validation');
+  assert.equal((await cache.putPage('page-1', { ...envelope(source), s2v: '8' })).kind, 'validation');
   for (const s2v of [5, 6]) assert.equal((await cache.putPage('page-1', { ...envelope(source), s2v })).kind, 'validation');
   assert.equal(calls.length, 0);
 });

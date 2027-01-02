@@ -173,6 +173,7 @@ function readingSurface(over = {}) {
 }
 
 function readingHarness(t, {
+  control = null,
   open = { pos: P(4), t: 10, doc: 'D1', ver: 'v1', meta: 'm1' }, onPost = null, surface = {}, followIdleMs,
   storage = null, openFiles = null,
 } = {}) {
@@ -196,7 +197,7 @@ function readingHarness(t, {
   };
   const { st, adapter } = readingSurface(surface);
   const sync = createReadingSync({
-    api, timers: clock, now: () => clock.now, raf: (fn) => clock.setTimeout(fn, 16), notify: (m) => notes.push(m),
+    api, control, timers: clock, now: () => clock.now, raf: (fn) => clock.setTimeout(fn, 16), notify: (m) => notes.push(m),
     storage, openFiles, watchFactory: (url) => {
       const source = createFakeEventSource(url);
       sources.push(source);
@@ -2018,4 +2019,17 @@ test('markdown preview hooks block data:image/svg+xml and reading-frame rejects 
   channel.handleMessage({ source: win, origin: 'null', data: { ws: 'fh', t: 'open', rel: 'other.md' } });
   assert.deepEqual(opened, ['docs/other.md']);
   channel.dispose();
+});
+
+test('reading: agent requests travel on the watch stream, and a reconnect asks for a missed one', async (t) => {
+  const seen = [];
+  let asked = 0;
+  const h = readingHarness(t, { control: { onEvent: (event) => seen.push(event), catchUp: async () => { asked += 1; } } });
+  h.emit('ui', { kind: 'ui', op: 'show', id: 'r1', rel: 'a.png', name: 'a.png', seq: 7 });
+  await h.advance(0);
+  assert.deepEqual(seen.map(({ op, id }) => [op, id]), [['show', 'r1']]);
+  assert.equal(asked, 0);
+  h.emit('resync', { kind: 'resync', seq: 8 });
+  await h.advance(0);
+  assert.equal(asked, 1);
 });

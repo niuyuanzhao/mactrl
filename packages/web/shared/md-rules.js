@@ -404,7 +404,7 @@ function numish(c) {
 
 function groupStarts(rows, width) {
   const first = rows.map((r) => String(r[0] || '').trim());
-  if (first[0] && first.some((x) => !x)) {
+  if (first.some(Boolean) && first.some((x) => !x)) {
     const at = first.map((x, i) => (x && i ? i : -1)).filter((i) => i > 0);
     const lens = [0].concat(at).map((s, k, a) => (a[k + 1] || rows.length) - s);
     if (at.length && lens.filter((n) => n >= 2).length >= 2) return at;
@@ -589,8 +589,30 @@ function wikiInlineRule(state, silent) {
   return true;
 }
 
+const CJK = /[\u2e80-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]/;
+
+/**
+ * CommonMark finds the ends of emphasis by the spaces between words. Chinese has none, so `**重点：**后文`
+ * or `*“词”*的` would show their asterisks. Next to a CJK character only a space keeps a mark closed.
+ */
+function allowCjkEmphasis(md) {
+  const Base = md.inline?.State;
+  if (typeof Base?.prototype?.scanDelims !== 'function') return;
+  md.inline.State = class extends Base {
+    scanDelims(start, canSplitWord) {
+      const run = super.scanDelims(start, canSplitWord);
+      if (!canSplitWord || (run.can_open && run.can_close)) return run;
+      const before = start > 0 ? this.src[start - 1] : ' ';
+      const after = start + run.length < this.posMax ? this.src[start + run.length] : ' ';
+      if (!CJK.test(before) && !CJK.test(after)) return run;
+      return { ...run, can_open: !/\s/.test(after), can_close: !/\s/.test(before) };
+    }
+  };
+}
+
 /** Install the math, LaTeX, figure-caption, table and wiki-link rules on a markdown-it instance. */
 export function installMarkdownRules(md, { figures = false } = {}) {
+  allowCjkEmphasis(md);
   const interrupt = { alt: ['paragraph', 'reference', 'blockquote', 'list'] };
   md.block.ruler.before('fence', 'tp_mathblock', mathBlockRule, interrupt);
   md.block.ruler.before('fence', 'tp_latexblock', latexBlockRule, interrupt);
@@ -627,17 +649,147 @@ export function splitTableRow(line, { latexDelims = false } = {}) {
   return out;
 }
 
+const CELL_ARG = '\\s*\\{((?:[^{}]|\\{[^{}]*\\})*)\\}';
+const MULTICOLUMN = new RegExp(`^\\\\multicolumn\\s*\\{\\s*(\\d{1,2})\\s*\\}${CELL_ARG}\\s*\\{([\\s\\S]*)\\}$`);
+const MULTIROW = new RegExp(`^\\\\multirow\\s*(?:\\[[^\\]]*\\])?${CELL_ARG}${CELL_ARG}\\s*\\{([\\s\\S]*)\\}$`);
+const ROW_RULE = /^(?:\\(?:(?:top|mid|bottom)rule|hline)(?![A-Za-z])|\\(?:cmidrule|cline)\s*(?:\([^)]*\))?\s*\{[^{}]*\}|\s)+/;
+const STYLE_MARK = { textbf: '**', emph: '*', textit: '*', textsl: '*', texttt: '`' };
+const TEXT_STYLE = /\\(textbf|emph|textit|textsl|texttt|textsc|textrm|textsf|textnormal|underline)\s*\{([^{}]*)\}/g;
+const DASHES = { '---': '\u2014', '--': '\u2013' };
+
+/** Read the LaTeX that Markdown has no form for (a spanning cell, text style, a dash) from one cell. */
+function tableCell(raw) {
+  let text = String(raw ?? '').trim();
+  let span = 1;
+  let align = '';
+  const multi = MULTICOLUMN.exec(text);
+  if (multi) {
+    span = Math.max(1, Number(multi[1]));
+    align = /c/.test(multi[2]) ? 'tp-c' : /r/.test(multi[2]) ? 'tp-num' : '';
+    text = multi[3].trim();
+  }
+  const rows = MULTIROW.exec(text);
+  if (rows) text = rows[3].trim();
+  if (text.includes('\\') && !/[`$]/.test(text)) {
+    for (let last = ''; last !== text;) { // Inside out: a style may wrap another one.
+      last = text;
+      text = text.replace(TEXT_STYLE, (_, name, inner) => `${STYLE_MARK[name] ?? ''}${inner}${STYLE_MARK[name] ?? ''}`);
+    }
+  }
+  return { text: DASHES[text] ?? text, span, align };
+}
+
+/** One row as cells by column; `null` marks a column covered by the spanning cell before it. */
+function tableColumns(raw, limit = Infinity) {
+  const out = [];
+  for (let j = 0; j < raw.length; j++) {
+    const cell = tableCell(raw[j]);
+    cell.span = Math.max(1, Math.min(cell.span, limit - out.length));
+    out.push(cell);
+    for (let k = 1; k < cell.span; k++) {
+      if (j + 1 < raw.length && raw[j + 1] === '') j++;
+      out.push(null);
+    }
+  }
+  return out;
+}
+
+/** Body rows without the rule rows between them, and the rows that a printed rule stands above. */
+function tableBody(rows) {
+  const body = [];
+  const ruled = new Set();
+  for (const row of rows) {
+    const filled = row.filter(Boolean);
+    const rule = filled.length > 0 && (filled.every((c) => !c.replace(ROW_RULE, ''))
+      || (row.length > 1 && filled.length === row.length && filled.every((c) => /^:?-{3,}:?$/.test(c))));
+    const lead = !rule && ROW_RULE.test(row[0]) && row[0].trimStart().startsWith('\\');
+    if ((rule || lead) && body.length) ruled.add(body.length);
+    if (!rule) body.push(lead ? [row[0].replace(ROW_RULE, ''), ...row.slice(1)] : row);
+  }
+  ruled.delete(body.length);
+  return { body, ruled };
+}
+
+const isRuleRow = (line) => splitTableRow(line).filter(Boolean).every((c) => !c.replace(ROW_RULE, ''));
+
+/**
+ * Give every pipe table its `| --- |` line: without one under the first row Markdown reads the rows as
+ * prose. A page transcription may leave it out, or write a printed rule (`| \\midrule |`) in its place.
+ */
+export function divideTables(markdown) {
+  const lines = String(markdown ?? '').split('\n');
+  const out = [];
+  let fence = '';
+  for (let i = 0; i < lines.length;) {
+    const mark = FENCE_MARK.exec(lines[i])?.[1];
+    if (mark && (!fence || (mark[0] === fence[0] && mark.length >= fence.length))) fence = fence ? '' : mark;
+    let end = i;
+    while (!fence && end < lines.length && /^\s*\|.*\|\s*$/.test(lines[end])) end++;
+    if (end === i) { out.push(lines[i++]); continue; }
+    let run = lines.slice(i, end);
+    i = end;
+    const first = run.findIndex((line) => !isRuleRow(line));
+    const width = Math.max(...run.map((line) => splitTableRow(line).length));
+    if (first >= 0 && width > 1 && run.length - first > 1 && !isDivider(run[first]) && !isDivider(run[first + 1])) {
+      run = [run[first], `|${' --- |'.repeat(width)}`, ...run.slice(first + 1)];
+    }
+    out.push(...run);
+  }
+  return out.join('\n');
+}
+
+/** Rewrite the LaTeX cells of pipe tables as plain Markdown, for files read outside the workspace. */
+export function plainTables(markdown) {
+  const out = [];
+  for (const line of String(markdown ?? '').split('\n')) {
+    if (!/^\s*\|/.test(line) || !/\\(?:multi(?:column|row)|(?:top|mid|bottom|cmid)rule|hline|cline)/.test(line)) { out.push(line); continue; }
+    const { body } = tableBody([splitTableRow(line)]);
+    if (!body.length) continue;
+    const cells = tableColumns(body[0]).map((c) => (c ? c.text : ''));
+    out.push(`| ${cells.map((c) => c.split(/(\$[^$]*\$)/).map((p, i) => (i % 2 ? p : p.replace(/\|/g, '\\|'))).join('')).join(' | ')} |`);
+  }
+  return out.join('\n');
+}
+
+/** Whether the first body row only names columns: no row label, and names or round percentages in the rest. */
+function isSubHeader(row, width) {
+  if (!row || row.length !== width || row[0]?.text !== '') return false;
+  const names = row.slice(1).filter((c) => c?.text).map((c) => c.text.replace(/\\[A-Za-z]+/g, ''));
+  return names.filter((name) => /\p{L}/u.test(name)).length > 0 && names.length > 1
+    && names.every((name) => /\p{L}/u.test(name) || /^\**\d+\s*\\?%\**$/.test(name));
+}
+
 /**
  * Plan a pipe table: pad every row to one width (a short header is padded on the left when the
  * first body column is a row-group label), pick per-column alignment classes, and find group rows.
+ * Cells are `{text, span, align}` by column, with `null` where a spanning cell covers the column.
  */
 export function planTable(lines, { latexDelims = false } = {}) {
   const split = (line) => splitTableRow(line, { latexDelims });
-  const hcells = split(lines[0]);
-  const rows = lines.slice(2).map(split);
+  const { body, ruled } = tableBody(lines.slice(2).map(split));
+  const rawHead = split(lines[0]);
+  const longest = Math.max(0, ...body.map((r) => r.length));
+  while (longest && rawHead.length > longest && !rawHead.at(-1)) rawHead.pop();
+  const limit = Math.max(rawHead.length, longest);
+  const hcells = tableColumns(rawHead, limit);
+  const rows = body.map((r) => tableColumns(r, limit));
   const width = Math.max(hcells.length, ...rows.map((r) => r.length));
-  const pad = (n) => Array(Math.max(0, n)).fill('');
-  const groupCol = rows.some((r) => r.length === width && !r[0]);
+  const pad = (n) => Array.from({ length: Math.max(0, n) }, () => ({ text: '', span: 1, align: '' }));
+  // A second header line: the blanks beside a title in the first one are columns that title stands over.
+  if (isSubHeader(rows[0], width)) {
+    // A short line lost blanks: after the row label when it has one, else behind its last title.
+    hcells.splice(hcells[0]?.text ? 1 : hcells.length, 0, ...pad(width - hcells.length));
+    for (let j = 1, title = null; j < hcells.length; j++) {
+      const cell = hcells[j];
+      if (cell?.text) title = cell.span === 1 ? j : null;
+      else if (cell && title !== null && rows[0][j]?.text) {
+        hcells[title].span++;
+        hcells[title].align = 'tp-c';
+        hcells[j] = null;
+      } else if (cell) title = null;
+    }
+  }
+  const groupCol = rows.some((r) => r.length === width && !r[0].text);
   const head = hcells.length < width && groupCol
     ? pad(width - hcells.length).concat(hcells)
     : hcells.concat(pad(width - hcells.length));
@@ -646,9 +798,10 @@ export function planTable(lines, { latexDelims = false } = {}) {
     const s = (seps[j] || '').trim();
     if (/^:-+:$/.test(s)) return 'tp-c';
     if (/^-+:$/.test(s)) return 'tp-num';
-    const votes = rows.map((r) => numish(r[j])).filter((v) => v !== null);
+    const votes = rows.map((r) => (r[j]?.span === 1 ? numish(r[j].text) : null)).filter((v) => v !== null);
     const yes = votes.filter(Boolean).length;
     return yes >= 2 && yes >= votes.length * 0.6 ? 'tp-num' : '';
   });
-  return { head, rows, width, colClasses, groupRows: new Set(groupStarts(rows, width)) };
+  const groupRows = ruled.size ? ruled : new Set(groupStarts(rows.map((r) => r.map((c) => c?.text ?? '')), width));
+  return { head, rows: rows.map((r) => r.concat(pad(width - r.length))), width, colClasses, groupRows };
 }

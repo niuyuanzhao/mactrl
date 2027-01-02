@@ -456,6 +456,16 @@ def test_real_slimmed_workstation_yaml_resolves_all_plugin_services_and_56_phase
 
     home = tmp_path / "home"
     home.mkdir()
+    # Projects that live only on this machine are declared by path: keep them reachable, and count what they declare.
+    local_labels = set()
+    for entry in raw_doc["plugins"]:
+        source = entry.get("source") or ""
+        if source.startswith("path:~/"):
+            project, link = Path(source[5:]).expanduser(), home / source[7:]
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(project)
+            declared = yaml.safe_load((project / "mactrl-plugin.yaml").read_text(encoding="utf-8"))
+            local_labels |= {service["label"] for service in declared.get("services") or ()}
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("MACTRL_SOURCE_DIR", str(PLATFORM_ROOT))
 
@@ -479,7 +489,7 @@ def test_real_slimmed_workstation_yaml_resolves_all_plugin_services_and_56_phase
         "org.macos-platform.rime-rerank",
     }
     resolved_labels = {svc.label for svc in profile.services}
-    assert resolved_labels == expected_labels | raw_service_labels
+    assert resolved_labels == expected_labels | raw_service_labels | local_labels
     workspace = next(svc for svc in profile.services if svc.label == "org.macos-platform.workspace")
     tmux = next(svc for svc in profile.services if svc.label == "org.macos-platform.tmux")
     assert workspace.process_type == tmux.process_type == "Interactive"
@@ -503,8 +513,8 @@ def test_real_slimmed_workstation_yaml_resolves_all_plugin_services_and_56_phase
     ext_id_idx = by_phase["inkscape"].argv.index("--extension-id")
     assert by_phase["inkscape"].argv[ext_id_idx + 1].endswith(".output.fast_pdf")
 
-    # All 6 MCP servers are owned by their respective enabled plugins.
-    assert set(resolved.mcp_servers) == {"canvas", "colab", "ConceptKnowledge", "ConceptExplain", "compute", "gemini-web"}
+    # All 7 MCP servers are owned by their respective enabled plugins.
+    assert set(resolved.mcp_servers) == {"canvas", "colab", "ConceptKnowledge", "ConceptExplain", "compute", "webui", "gemini-web"}
 
     # P-21: platform/examples/profile.yaml has zero unreplaced owner placeholders.
     example_text = (PLATFORM_ROOT / "examples" / "profile.yaml").read_text(encoding="utf-8")

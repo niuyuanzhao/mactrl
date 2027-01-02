@@ -20,7 +20,12 @@ RULES:
   Keep fences only where the source block already has them.
 - In tables, TRANSLATE the header row and any prose cells. Leave model
   names, numbers, units and citations as they are. A table whose header row
-  is still English is wrong.
+  is still English is wrong. Copy | \midrule | rows and the
+  \multicolumn{N}{c}{...} wrapper as they are and translate only the text
+  inside it. A dash cell stays a dash.
+- Keep the emphasis on the words it covers, in prose, lists, captions and
+  table cells alike: **bold**, *italic*, ***bold italic*** and `monospace`
+  in the source mark the same words in the translation.
 - Keep verbatim, untranslated: math ($...$ and $$...$$), code, identifiers,
   URLs, emails, citation markers like (Smith et al., 2023), and bibliography
   entries. A references block stays in English — that is correct, not a miss.

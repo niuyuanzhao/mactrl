@@ -18,7 +18,7 @@ export const STREAM_STRINGS = Object.freeze({
   pageEmpty: '本页未解析出内容 · 重试',
   pageUntranslated: '本页未翻译 · 重试翻译',
   stageTwoIncomplete: '译文未完成 · 重试翻译',
-  retryStageTwo: '重新翻译本页第二段',
+  retryStageTwo: '重新翻译本页',
   retryBlock: '重新翻译此段',
   retryingBlock: '正在重新翻译…',
   retryBlockFailed: '重试失败 · 重试',

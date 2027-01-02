@@ -12,8 +12,19 @@ RULES:
   each table. Start the output with @@B.
 - Transcribe EVERY unit on the page, in reading order. Never summarize,
   never skip, never merge two units.
-- Use Markdown: #/##/### headings, - lists, | | tables, **bold**.
-  A table on the page MUST come out as a Markdown table, one row per line.
+- Use Markdown: #/##/### headings, - lists, | | tables. Keep the emphasis
+  the page prints, in prose, lists, captions and table cells alike:
+  **bold**, *italic*, ***bold italic***, `monospace`. Headings and table
+  headers are bold by themselves, so add no ** there. A math variable is
+  $x$, never *x*.
+  A table on the page MUST come out as a Markdown table, one row per line,
+  with the | --- | --- | line directly under its first header row. Without
+  that line it is no table, and | \midrule | never stands in for it.
+  Markdown has no form for two things a table may print; write them so:
+    a cell across N columns:  \multicolumn{N}{c}{text}, then N-1 empty cells
+    a rule between body rows: a row of its own, | \midrule |
+  Everything else in a cell is plain Markdown: a bold number is **0.28**,
+  not $\mathbf{0.28}$, and a printed dash is —, not ---.
 - Never wrap the output or a table in code fences, including ```markdown.
   Fences are only for actual pseudocode and source code.
 - A table and its caption ("Table 2: ...") are ONE block: put the caption
@@ -37,6 +48,10 @@ RULES:
     2:   $y \leftarrow$ score of $x$  ▷ comment
     3: end for
     ```
+- A theorem, lemma, definition, assumption or proof is a paragraph, even when it
+  is printed in italics: **Theorem 1** (Name). *Let $T \ge 1$ and ...*, one block
+  with its math in $...$. $$...$$ is only for an equation printed on a line of its
+  own. Never write a sentence as \text{...} inside math.
 - Math -> LaTeX: $...$ inline, $$...$$ display. Copy every printed display
   equation number (at either margin) as \tag{3} or \tag{A.1} at the end,
   inside the $$...$$. Do not add a tag to an unnumbered equation. Equations

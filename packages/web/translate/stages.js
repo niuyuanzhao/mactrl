@@ -6,7 +6,7 @@
 // per-block prose echoes and splits the cross-page sentence back onto both pages. Pure functions
 // over strings and page records; `pages` is the ordered list of page units of the current document.
 import {
-  closeInlineMath, inspectMath, mathStructureError, normalizeMath, stageOneMathError,
+  closeInlineMath, divideTables, inspectMath, mathStructureError, normalizeMath, stageOneMathError,
 } from '../shared/md-rules.js';
 import { backfillEquationLabels } from './pdf-extract.js';
 import { checkableProse } from './prose.js';
@@ -113,10 +113,86 @@ function stripLoneFence(text, source) {
   return clean.trim() || text;
 }
 
+const TEXT_GROUP = /\\(text|textrm|textup|textnormal|mbox|textit|textbf)\s*\{/y;
+const TEXT_MARK = { textit: '*', textbf: '**' };
+const SPACING = '(?:\\s|~|\\\\(?:qquad|quad|[,;:! ]))*';
+const EDGE_SPACING = new RegExp(`^${SPACING}|${SPACING}$`, 'g');
+const wordCount = (text) => (text.match(/\p{L}{2,}/gu) ?? []).length;
+
+/** A formula split at its outermost \text{…} groups as {prose, words}; null when it is laid out as math. */
+function proseOfFormula(tex) {
+  if (/\\begin\s*\{|\\\\|(?<!\\)&|\\tag\b/.test(tex)) return null;
+  const parts = [];
+  let words = 0;
+  const math = (raw) => {
+    const body = raw.replace(EDGE_SPACING, '');
+    if ((body.match(/\\left(?![a-zA-Z])/g) ?? []).length !== (body.match(/\\right(?![a-zA-Z])/g) ?? []).length) return false;
+    const [, core, stop = ''] = /^([\s\S]*?)((?<!\\)[.,;:])?$/.exec(body);
+    if (body) parts.push(core ? ` $${core.trim()}$${stop} ` : stop);
+    return true;
+  };
+  let depth = 0;
+  let from = 0;
+  for (let i = 0; i < tex.length; i++) {
+    if (tex[i] === '{') depth++;
+    else if (tex[i] === '}') depth--;
+    if (tex[i] !== '\\') continue;
+    TEXT_GROUP.lastIndex = i;
+    const open = depth === 0 ? TEXT_GROUP.exec(tex) : null;
+    if (!open) { i++; continue; }
+    let close = TEXT_GROUP.lastIndex;
+    for (let inner = 1; close < tex.length; close++) {
+      if (tex[close] === '\\') close++;
+      else if (tex[close] === '{') inner++;
+      else if (tex[close] === '}' && --inner === 0) break;
+    }
+    const text = tex.slice(TEXT_GROUP.lastIndex, close).replace(/\\([%&#_$])/g, '$1');
+    if (close >= tex.length || /\\|\$/.test(text) || !math(tex.slice(from, i))) return null;
+    const mark = text.trim() ? TEXT_MARK[open[1]] ?? '' : '';
+    parts.push(mark ? text.replace(/^(\s*)([\s\S]*?)(\s*)$/, `$1${mark}$2${mark}$3`) : text);
+    words += wordCount(text);
+    i = close;
+    from = close + 1;
+  }
+  if (!math(tex.slice(from))) return null;
+  const prose = parts.join('').replace(/\s+/g, ' ').replace(/ ([.,;:)])/g, '$1').trim();
+  return inspectMath(prose).error ? null : { prose, words };
+}
+
+/**
+ * Prose that stage 1 wrote as display math (an italic theorem statement, one $$\text{…}$$ per printed
+ * line) back to one paragraph with inline math: a formula is copied, never translated. A run counts when
+ * one of its lines has at least six words outside the math; its shorter lines need three.
+ */
+function proseBlocks(blocks) {
+  const readable = blocks.map((b) => {
+    if (!/\\(?:text|mbox)/.test(b) || !pureDisplayBlock(b)) return null;
+    const [span] = inspectMath(contClean(b)).spans;
+    const line = span.label ? null : proseOfFormula(span.tex);
+    return line && line.words >= 3 ? line : null;
+  });
+  const out = [];
+  for (let i = 0; i < blocks.length; i++) {
+    let end = i;
+    while (readable[end]) end++;
+    if (!readable.slice(i, end).some((line) => line.words >= 6)) {
+      out.push(...blocks.slice(i, Math.max(end, i + 1)));
+      i = Math.max(end, i + 1) - 1;
+      continue;
+    }
+    // What follows is no equation any more, so it does not interrupt the sentence before it.
+    if (out.length) out.push(out.pop().replace(/\n[ \t]*\[\[EQ-CONT\]\][ \t]*$/, ''));
+    out.push(readable.slice(i, end).map((line) => line.prose)
+      .reduce((text, line) => (/\p{Ll}-$/u.test(text) && /^\p{Ll}/u.test(line) ? text.slice(0, -1) + line : `${text} ${line}`)));
+    i = end - 1;
+  }
+  return out;
+}
+
 /**
  * Canonical stage-1 text: remove protocol and Markdown-only wrappers, normalize seam markers,
- * drop standalone page numbers, and separate headings from the prose that follows. Untouched
- * text is returned as is, so repeated calls are stable.
+ * drop standalone page numbers, separate headings from the prose that follows, and turn prose
+ * written as formulas back into prose. Untouched text is returned as is, so repeated calls are stable.
  */
 export function canonS1(txt, equationLabels) {
   const s = unwrapMarkdownFence(String(txt || ''), /^@@B$/m, '@@B\n').replace(S1_AT_CONT, '[[$1]]');
@@ -132,11 +208,13 @@ export function canonS1(txt, equationLabels) {
       out.push(normalizeMath(b.slice(0, brk).trim()), normalizeMath(b.slice(brk).trim()));
       continue;
     }
-    const norm = normalizeMath(b);
+    const norm = divideTables(normalizeMath(b));
     if (norm !== b) changed = true;
     out.push(norm);
   }
-  return backfillEquationLabels(changed && out.length ? `@@B\n${out.join('\n@@B\n')}` : s, equationLabels);
+  const blocks = proseBlocks(out);
+  if (blocks.length !== out.length || blocks.some((b, i) => b !== out[i])) changed = true;
+  return backfillEquationLabels(changed && blocks.length ? `@@B\n${blocks.join('\n@@B\n')}` : s, equationLabels);
 }
 
 /** Validate a canonicalized Stage-1 page transcription; returns '' when structurally valid. */
@@ -221,7 +299,7 @@ function slotSources(stage1, { cut = null, refplan = null, ovt = '' } = {}) {
   return (id) => (send[id - 1] !== undefined && id === send.length && ovt ? `${send[id - 1]} ${ovt}` : send[id - 1]);
 }
 
-/** Unwrap a complete cached Stage-2 reply and repair dropped closing `$` slot by slot. */
+/** Unwrap a complete cached Stage-2 reply; put back dropped closing `$` and table dividers slot by slot. */
 export function repairStageTwo(stage1, zh, layout) {
   if (typeof zh !== 'string') return zh;
   const text = unwrapMarkdownFence(zh, ZH_SLOT_LINE);
@@ -230,7 +308,7 @@ export function repairStageTwo(stage1, zh, layout) {
   let changed = false;
   for (const [id, z] of zhMap) {
     const src = source(id);
-    const fixed = src === undefined ? z : closeInlineMath(src, z);
+    const fixed = divideTables(src === undefined ? z : closeInlineMath(src, z));
     if (fixed === z) continue;
     zhMap.set(id, fixed);
     changed = true;
@@ -506,6 +584,26 @@ function isInterrupter(block) {
 
 const unjoinable = (block) => isInterrupter(block) || FENCE.test(String(block || ''));
 
+/** Index of the text that goes on with the sentence cut at block `i`, past everything in between, or -1. */
+function sentenceRest(blocks, i, keep) {
+  if (!seamAfter(blocks[i])) return -1;
+  let j = i + 1;
+  while (j < blocks.length && !keep.has(j) && isInterrupter(blocks[j])) j++;
+  const found = j > i + 1 && j < blocks.length && !keep.has(j) && !FENCE.test(blocks[j]) && blockKind(blocks[j]) !== 'heading';
+  return found ? j : -1;
+}
+
+/**
+ * Whether a stage-2 reply stored before version 8 no longer fits its page. `blocks` is stage 1 as stored,
+ * `now` as read today: prose written as a formula was never translated, and a cut sentence used to take
+ * the second block after it as its rest, whatever that was.
+ */
+export function slotsMovedSinceV7(blocks, now) {
+  if (blocks.length !== now.length || blocks.some((b, i) => EQ_BLOCK.test(b) !== EQ_BLOCK.test(now[i]))) return true;
+  return blocks.some((b, i) => i + 2 < blocks.length && isInterrupter(blocks[i + 1]) && seamAfter(b)
+    && (isInterrupter(blocks[i + 2]) || blockKind(blocks[i + 2]) === 'heading'));
+}
+
 const proseJoinText = (blocks, parts) => parts.map((k) => contClean(blocks[k])).filter(Boolean).join(' ');
 const eqJoinText = (blocks, parts, eq) => parts.concat(eq).sort((a, b) => a - b)
   .map((k) => normalizeMath(contClean(blocks[k]))).filter(Boolean).join('\n\n');
@@ -533,18 +631,15 @@ export function foldCont(blocks, keep = new Set()) {
       i++;
       continue;
     }
-    if (seamAfter(b) && i + 2 < blocks.length && isInterrupter(blocks[i + 1])
-        && !keep.has(i + 1) && !keep.has(i + 2) && !FENCE.test(blocks[i + 2])) {
+    let rest = sentenceRest(blocks, i, keep);
+    if (rest > 0) {
       const parts = [i];
-      const mid = [i + 1];
-      let j = i + 2;
-      for (;;) {
-        parts.push(j);
-        if (seamAfter(blocks[j]) && j + 2 < blocks.length && !keep.has(j + 1) && !keep.has(j + 2)
-            && isInterrupter(blocks[j + 1]) && !FENCE.test(blocks[j + 2])) {
-          mid.push(j + 1);
-          j += 2;
-        } else break;
+      const mid = [];
+      let j = i;
+      for (; rest > 0; rest = sentenceRest(blocks, j, keep)) {
+        for (let m = j + 1; m < rest; m++) mid.push(m);
+        parts.push(rest);
+        j = rest;
       }
       if (mid.every((m) => EQ_BLOCK.test(blocks[m]))) {
         plan.push({ kind: 'join', parts, mid: [], eq: mid, sendIdx: send.length });

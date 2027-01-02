@@ -1,6 +1,7 @@
 // ZIP export of translated documents (Markdown + vector SVGs / raster PNG assets).
 // Posts `{name, files}` to POST /api/export/zip and downloads the returned one-time
 // `/api/export/get?t=...` URL. Prompts via the inline confirmation bar when untranslated units remain.
+import { plainTables } from '../shared/md-rules.js';
 import { CONT_ANY, FIG_ANY, composePage, contClean, pageBlocks } from './stages.js';
 import { texResolveStr } from './tex-build.js';
 
@@ -50,7 +51,7 @@ export function exportPdfMd(units) {
     } else {
       blocks = [String(u.zh)];
     }
-    blocks = blocks.map((md) => String(md)
+    blocks = blocks.map((md) => plainTables(md)
       .replace(CONT_ANY, '')
       .replace(/\[\[CONT\]\]\s*/g, '')
       .replace(/^\s+/, ''));

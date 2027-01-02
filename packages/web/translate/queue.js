@@ -4,7 +4,7 @@
 // (3 and 3, below the server's 6-way semaphores so interactive requests keep free connections).
 // Cache hits skip the network: a complete page envelope paints at once, a stage-1-only envelope
 // re-runs just stage 2. A 503 marks the queue dead once; cancel() aborts every request in flight.
-import { closeInlineMath, mathStructureError, normalizeMath } from '../shared/md-rules.js';
+import { closeInlineMath, divideTables, mathStructureError, normalizeMath } from '../shared/md-rules.js';
 import { TRANSLATE_TARGET, cacheKey, packEnv, unpackEnv } from './cache.js';
 import {
   CONT_ANY, CTX_CHARS, canonS1, checkPageProse, contClean, ctxClean, foldCont, maskDisplayMath, neighbour,
@@ -271,7 +271,7 @@ export function createTranslationQueue({
         const source = slotSource(id);
         const unmasked = unmaskDisplayMath(got.get(i + 1), masks[i], source);
         if (!unmasked.ok) { slotBad.add(id); map.delete(id); return; }
-        const zh = closeInlineMath(source, unmasked.text);
+        const zh = divideTables(closeInlineMath(source, unmasked.text));
         if (mathStructureError(contClean(source), contClean(zh))) {
           slotBad.add(id);
           map.delete(id);
